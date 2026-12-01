@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "async_hooks";
 import { PoolClient } from "pg";
 import Decimal from "decimal.js";
 import { pool } from "../db/pool";
-import { confirmarMovimiento, registrarMovimientoCuentaCorriente } from "./cuentaCorriente.service";
+import { CANAL_SIN_BANCO, confirmarMovimiento, crearCanal, registrarMovimientoCuentaCorriente } from "./cuentaCorriente.service";
 import { abrirTurnoSiFalta } from "./cierreCaja.service";
 import { aplicarMovimientoLeg } from "./transaccionService";
 import { generarUrlTemporal, subirArchivo } from "./almacenamiento.service";
@@ -600,6 +600,73 @@ export async function pagarSolicitud(movimientoId: number, usuarioId: number, me
     throw err;
   }
   return obtenerTaquilla();
+}
+
+// ---------- Deudas y préstamos (Cuentas por Cobrar) desde la taquilla ----------
+
+/** Clientes para pagar una deuda o recibir un préstamo: primero los que deben (con su saldo), después el resto. */
+export async function buscarDeudores(texto: string) {
+  const q = texto.trim();
+  if (q.length < 2) return [];
+  const r = await pool.query(
+    `SELECT t.id AS tercero_id, t.nombre, t.telefono, t.identificacion,
+            cc.id AS cuenta_id, m.codigo AS moneda_codigo, cc.saldo_actual
+     FROM terceros t
+     LEFT JOIN cuentas_corrientes cc ON cc.tercero_id = t.id AND cc.modulo = 'POR_COBRAR'
+     LEFT JOIN monedas m ON m.id = cc.moneda_id
+     WHERE t.nombre ILIKE $1 OR t.telefono ILIKE $1 OR t.identificacion ILIKE $1
+     ORDER BY (cc.id IS NULL), (cc.saldo_actual = 0), t.nombre
+     LIMIT 25`,
+    [`%${q}%`]
+  );
+  return r.rows as {
+    tercero_id: number;
+    nombre: string;
+    telefono: string | null;
+    identificacion: string | null;
+    cuenta_id: number | null;
+    moneda_codigo: string | null;
+    saldo_actual: string | null;
+  }[];
+}
+
+/**
+ * PAGO: el cliente vino a pagar lo que debe → el efectivo entra a la caja y su deuda baja.
+ * PRESTAMO: se le prestó → el efectivo sale de la caja y su deuda sube.
+ * Va en su cuenta de Cuentas por Cobrar en esa moneda (se le abre si no la tiene).
+ */
+export async function movimientoDeudaTaquilla(input: { terceroId: number; monedaCodigo: CodigoMoneda; monto: string; tipo: "PAGO" | "PRESTAMO"; nota?: string; usuarioId: number }) {
+  const monto = aDecimal(input.monto, "El monto");
+  if (monto.lte(0)) throw errorHttp("El monto debe ser mayor a cero", 400);
+  const caja = await cajaDeTaquilla();
+  const moneda = (await monedasDeTaquilla()).find((m) => m.codigo === input.monedaCodigo);
+  if (!moneda) throw errorHttp("Esa moneda no se maneja en taquilla", 400);
+  await exigirSesion(caja.id, moneda.id, input.usuarioId);
+  const tercero = (await pool.query(`SELECT id, nombre FROM terceros WHERE id = $1`, [input.terceroId])).rows[0];
+  if (!tercero) throw errorHttp("Cliente no encontrado", 404);
+  const cuenta = (
+    await pool.query(`SELECT id, canal_id FROM cuentas_corrientes WHERE tercero_id = $1 AND moneda_id = $2 AND modulo = 'POR_COBRAR' ORDER BY activo DESC, id LIMIT 1`, [tercero.id, moneda.id])
+  ).rows[0];
+  const canalId = cuenta?.canal_id ?? ((await crearCanal(CANAL_SIN_BANCO)).id as number);
+  const pago = input.tipo === "PAGO";
+  const nota = input.nota?.trim() ? ` · ${input.nota.trim()}` : "";
+  const r = await registrarMovimientoCuentaCorriente({
+    ...(cuenta ? { cuentaId: cuenta.id } : {}),
+    terceroId: tercero.id,
+    canalId,
+    monedaId: moneda.id,
+    modulo: "POR_COBRAR",
+    tipo: pago ? "ABONO" : "CARGO",
+    // pagó: baja lo que debe · préstamo: sube lo que debe
+    monto: (pago ? monto.negated() : monto).toFixed(4),
+    descripcion: `${pago ? `Pagó en ${caja.nombre.toLowerCase()}` : `Préstamo en ${caja.nombre.toLowerCase()}`}${nota}`,
+    usuarioId: input.usuarioId,
+    // y el efectivo entra (pagó) o sale (préstamo) de la caja de taquilla
+    cajaId: caja.id,
+    montoCaja: (pago ? monto : monto.negated()).toFixed(4),
+    monedaCajaId: moneda.id,
+  });
+  return { saldoNuevo: r.saldoNuevo, cuentaId: r.movimiento.cuenta_corriente_id as number, taquilla: await obtenerTaquilla() };
 }
 
 // ---------- Ingresos y egresos de ventanilla ----------

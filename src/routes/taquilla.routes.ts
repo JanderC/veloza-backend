@@ -15,6 +15,8 @@ import {
   moverConCajaFuerte,
   guardarComprobanteOperacion,
   moverCajaTaquilla,
+  buscarDeudores,
+  movimientoDeudaTaquilla,
   obtenerTaquilla,
   pagarSolicitud,
   urlComprobanteOperacion,
@@ -52,6 +54,33 @@ taquillaRouter.post("/sesion/cerrar", requireAuth, ROLES, async (req, res, next)
   try {
     const { contado } = z.object({ contado: porMoneda }).parse(req.body);
     res.json(await t(req, () => cerrarSesionTaquilla({ contado, usuarioId: req.user!.id })));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Deudas y préstamos (Cuentas por Cobrar): buscar el cliente
+taquillaRouter.get("/deudores", requireAuth, ROLES, async (req, res, next) => {
+  try {
+    res.json(await buscarDeudores(String(req.query.buscar ?? "")));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// El cliente pagó su deuda en la taquilla (entra a la caja) o se le prestó (sale de la caja): va a su cuenta por cobrar
+taquillaRouter.post("/deudas", requireAuth, ROLES, async (req, res, next) => {
+  try {
+    const datos = z
+      .object({
+        terceroId: z.number().int().positive(),
+        monedaCodigo: z.enum(["COP", "USD", "EUR"]),
+        monto: z.string().regex(/^\d+(\.\d+)?$/, "El monto no es un número válido"),
+        tipo: z.enum(["PAGO", "PRESTAMO"]),
+        nota: z.string().max(120).optional(),
+      })
+      .parse(req.body);
+    res.status(201).json(await t(req, () => movimientoDeudaTaquilla({ ...datos, usuarioId: req.user!.id })));
   } catch (err) {
     next(err);
   }

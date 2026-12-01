@@ -13,6 +13,7 @@ import {
   guardarComprobanteTransferencia,
   urlComprobanteTransferencia,
   pagarConfirmacionPorOtroMetodo,
+  saldarPorOtrosMetodos,
   pagarParteConfirmacion,
   reactivarMovimientoCuentaCorriente,
   avisarClientePorWhatsApp,
@@ -276,6 +277,18 @@ cuentasCorrientesRouter.put("/:id/moneda", requireAuth, requireRole("ADMIN", "AS
     if (id === undefined) return res.status(400).json({ error: "id inválido" });
     const { monedaId } = z.object({ monedaId: z.number().int().positive() }).parse(req.body);
     res.json(await cambiarMonedaCuenta(id, monedaId));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Confirmaciones: lo que el cliente me debe se pagó por otros métodos (no mueve ninguna caja)
+cuentasCorrientesRouter.post("/:id/saldar-otros-metodos", requireAuth, requireRole("ADMIN", "ASESOR", "CAJERO"), async (req, res, next) => {
+  try {
+    const id = entero(req.params.id);
+    if (id === undefined) return res.status(400).json({ error: "id inválido" });
+    const { monto } = z.object({ monto: z.string().regex(/^\d+(\.\d+)?$/, "El monto no es un número válido").optional() }).parse(req.body ?? {});
+    res.json(await saldarPorOtrosMetodos(id, req.user!.id, monto));
   } catch (err) {
     next(err);
   }

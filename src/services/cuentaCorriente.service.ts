@@ -1475,6 +1475,37 @@ export async function pagarConfirmacionPorOtroMetodo(movimientoId: number, cajaI
   }
 }
 
+/**
+ * Confirmaciones: el cliente me debe (saldo en negativo, p. ej. de días atrás) y lo pagó por otros métodos. Se anota
+ * el pago en su cuenta y queda saldado; no entra ni sale plata de ninguna caja. El pago queda marcado como pagado
+ * para que no aparezca en taquilla como algo por entregar.
+ */
+export async function saldarPorOtrosMetodos(cuentaId: number, usuarioId: number, montoTexto?: string) {
+  const c = (await pool.query(`SELECT id, tercero_id, canal_id, moneda_id, modulo, saldo_actual FROM cuentas_corrientes WHERE id = $1`, [cuentaId])).rows[0];
+  if (!c) throw errorHttp("Cuenta no encontrada", 404);
+  if (c.modulo !== "CAJA") throw errorHttp("Esto es solo para Confirmaciones", 400);
+  const debe = new Decimal(c.saldo_actual);
+  if (debe.gte(0)) throw errorHttp("Este cliente no tiene deuda en esta cuenta", 409);
+  const monto = montoTexto ? aDecimal(montoTexto, "El monto") : debe.abs();
+  if (monto.lte(0)) throw errorHttp("El monto debe ser mayor a cero", 400);
+  if (monto.gt(debe.abs())) throw errorHttp(`Me debe ${debe.abs().toFixed(2)}: no se puede saldar más que eso`, 400);
+  const pago = await registrarMovimientoCuentaCorriente({
+    cuentaId: c.id,
+    terceroId: c.tercero_id,
+    canalId: c.canal_id,
+    monedaId: c.moneda_id,
+    tipo: "ABONO",
+    monto: monto.toFixed(4),
+    descripcion: "Pagó por otros métodos (no mueve caja)",
+    usuarioId,
+  });
+  await pool.query(
+    `UPDATE movimientos_cuenta_corriente SET pagado_en = now(), pagado_por = $2, pagado_medio = 'OTROS', pagado_movimiento_id = $1 WHERE id = $1`,
+    [pago.movimiento.id, usuarioId]
+  );
+  return obtenerCuentaCorriente(c.id);
+}
+
 export async function anularMovimiento(movimientoId: number, usuarioId: number) {
   const r = await pool.query(
     `SELECT mc.*, cc.tercero_id, cc.canal_id, cc.moneda_id, mcaja.caja_id, mcaja.moneda_id AS caja_moneda_id, mcaja.tipo AS caja_tipo,

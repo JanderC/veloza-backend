@@ -1496,15 +1496,38 @@ export async function confirmacionesSinPagar(cuentaId: number) {
   return r.rows as { id: number; fecha: string; descripcion: string | null; pendiente: string }[];
 }
 
-export async function saldarPorOtrosMetodos(cuentaId: number, usuarioId: number, montoTexto?: string) {
+/**
+ * Confirmaciones · Pagar todo:
+ *   Me debe (saldo en negativo): el cliente pagó lo que debía (todo o una parte) por el método que sea. Se anota el
+ *     pago y, si se elige, esa plata entra a una caja o cuenta de la empresa; si no, no mueve ninguna caja. El pago
+ *     queda marcado como pagado para que no aparezca en taquilla como algo por entregar.
+ *   Yo le debo (saldo en positivo): se le pagan todas las confirmaciones sin pagar. Con una cuenta de la empresa sale
+ *     de ahí (como "Pagar por otro método" de cada una); sin cuenta, quedan pagadas sin mover ninguna caja.
+ */
+export async function saldarPorOtrosMetodos(
+  cuentaId: number,
+  usuarioId: number,
+  opciones: { monto?: string; cajaId?: number; metodo?: string; referencia?: string } = {}
+) {
   const c = (await pool.query(`SELECT id, tercero_id, canal_id, moneda_id, modulo, saldo_actual FROM cuentas_corrientes WHERE id = $1`, [cuentaId])).rows[0];
   if (!c) throw errorHttp("Cuenta no encontrada", 404);
   if (c.modulo !== "CAJA") throw errorHttp("Esto es solo para Confirmaciones", 400);
   const debe = new Decimal(c.saldo_actual);
-  // yo le debo: cada confirmación sin pagar queda pagada por otros métodos (sin mover ninguna caja)
+  const metodo = opciones.metodo?.trim() || "otros métodos";
+  const como = /^efectivo$/i.test(metodo) ? "en efectivo" : `por ${metodo}`;
+  const ref = opciones.referencia?.trim() ? ` · ${opciones.referencia.trim()}` : "";
+  const caja = opciones.cajaId ? (await pool.query(`SELECT id, nombre, tipo FROM cajas WHERE id = $1 AND activo`, [opciones.cajaId])).rows[0] : null;
+  if (opciones.cajaId && !caja) throw errorHttp("Esa caja o cuenta no existe o está inactiva", 404);
+
+  // ---------- yo le debo: cada confirmación sin pagar queda pagada
   if (debe.gt(0)) {
     const pendientes = await confirmacionesSinPagar(c.id);
     if (!pendientes.length) throw errorHttp("No tiene confirmaciones sin pagar: revisá los movimientos", 409);
+    if (caja) {
+      if (caja.tipo !== "BANCO") throw errorHttp("Lo que se le debe sale de una cuenta de la empresa; en efectivo se le paga en taquilla", 400);
+      for (const p of pendientes) await pagarConfirmacionPorOtroMetodo(p.id, caja.id, usuarioId);
+      return obtenerCuentaCorriente(c.id);
+    }
     for (const p of pendientes) {
       const apartada = await pool.query(
         `UPDATE movimientos_cuenta_corriente SET pagado_en = now(), pagado_por = $2, pagado_medio = 'OTROS' WHERE id = $1 AND pagado_en IS NULL AND NOT anulado RETURNING id`,
@@ -1520,7 +1543,7 @@ export async function saldarPorOtrosMetodos(cuentaId: number, usuarioId: number,
           monedaId: c.moneda_id,
           tipo: "ABONO",
           monto: new Decimal(p.pendiente).negated().toFixed(4),
-          descripcion: `Pago por otros métodos (no mueve caja)${referencia ? ` · ${referencia}` : ""}`,
+          descripcion: `Pago ${como} (no mueve caja)${referencia ? ` · ${referencia}` : ref}`,
           usuarioId,
         });
         await pool.query(`UPDATE movimientos_cuenta_corriente SET pagado_movimiento_id = $1 WHERE id = $2`, [pago.movimiento.id, p.id]);
@@ -1531,10 +1554,13 @@ export async function saldarPorOtrosMetodos(cuentaId: number, usuarioId: number,
     }
     return obtenerCuentaCorriente(c.id);
   }
+
+  // ---------- me debe: el cliente paga (todo o una parte)
   if (debe.gte(0)) throw errorHttp("Este cliente no tiene deuda en esta cuenta", 409);
-  const monto = montoTexto ? aDecimal(montoTexto, "El monto") : debe.abs();
+  const monto = opciones.monto ? aDecimal(opciones.monto, "El monto") : debe.abs();
   if (monto.lte(0)) throw errorHttp("El monto debe ser mayor a cero", 400);
-  if (monto.gt(debe.abs())) throw errorHttp(`Me debe ${debe.abs().toFixed(2)}: no se puede saldar más que eso`, 400);
+  if (monto.gt(debe.abs())) throw errorHttp(`Me debe ${debe.abs().toFixed(2)}: no se puede pagar más que eso`, 400);
+  const total = monto.eq(debe.abs());
   const pago = await registrarMovimientoCuentaCorriente({
     cuentaId: c.id,
     terceroId: c.tercero_id,
@@ -1542,8 +1568,10 @@ export async function saldarPorOtrosMetodos(cuentaId: number, usuarioId: number,
     monedaId: c.moneda_id,
     tipo: "ABONO",
     monto: monto.toFixed(4),
-    descripcion: "Pagó por otros métodos (no mueve caja)",
+    descripcion: `${total ? "Pago total" : "Abono"} ${como}${ref}${caja ? ` (entra a ${caja.nombre})` : " (no mueve caja)"}`,
     usuarioId,
+    // la plata que pagó entra a la caja o cuenta elegida, en la moneda de su cuenta
+    ...(caja ? { cajaId: caja.id, montoCaja: monto.toFixed(4), monedaCajaId: c.moneda_id } : {}),
   });
   await pool.query(
     `UPDATE movimientos_cuenta_corriente SET pagado_en = now(), pagado_por = $2, pagado_medio = 'OTROS', pagado_movimiento_id = $1 WHERE id = $1`,

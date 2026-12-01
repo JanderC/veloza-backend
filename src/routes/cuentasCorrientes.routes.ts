@@ -299,8 +299,15 @@ cuentasCorrientesRouter.post("/:id/saldar-otros-metodos", requireAuth, requireRo
   try {
     const id = entero(req.params.id);
     if (id === undefined) return res.status(400).json({ error: "id inválido" });
-    const { monto } = z.object({ monto: z.string().regex(/^\d+(\.\d+)?$/, "El monto no es un número válido").optional() }).parse(req.body ?? {});
-    res.json(await saldarPorOtrosMetodos(id, req.user!.id, monto));
+    const opciones = z
+      .object({
+        monto: z.string().regex(/^\d+(\.\d+)?$/, "El monto no es un número válido").optional(),
+        cajaId: z.number().int().positive().optional(), // a dónde entra (me debe) o de dónde sale (yo le debo); sin caja no mueve ninguna
+        metodo: z.string().trim().max(40).optional(),
+        referencia: z.string().trim().max(80).optional(),
+      })
+      .parse(req.body ?? {});
+    res.json(await saldarPorOtrosMetodos(id, req.user!.id, opciones));
   } catch (err) {
     next(err);
   }

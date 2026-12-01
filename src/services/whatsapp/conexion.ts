@@ -2,10 +2,13 @@ import makeWASocket, {
   Browsers,
   DisconnectReason,
   downloadMediaMessage,
+  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
   isLidUser,
   jidNormalizedUser,
   makeCacheableSignalKeyStore,
   type WAMessage,
+  type WAVersion,
   type WAMessageKey,
   type WASocket,
 } from "@whiskeysockets/baileys";
@@ -27,6 +30,26 @@ import { marcarArchivadoDesdeWhatsapp } from "./archivado";
 // Cada línea es independiente: que una se caiga o se desvincule no toca a las otras.
 
 export type EstadoConexion = "DESCONECTADO" | "CONECTANDO" | "ESPERANDO_QR" | "CONECTADO" | "REEMPLAZADA";
+
+// La versión de WhatsApp Web con la que se conecta. La que trae Baileys de fábrica envejece y WhatsApp la rechaza
+// (cierra con 405 y las líneas no vuelven a conectar): se pregunta la vigente y se recuerda unas horas.
+let versionWa: { version: WAVersion; hasta: number } | null = null;
+async function versionDeWhatsapp(): Promise<WAVersion | undefined> {
+  if (versionWa && versionWa.hasta > Date.now()) return versionWa.version;
+  for (const buscar of [() => fetchLatestWaWebVersion({}), () => fetchLatestBaileysVersion()]) {
+    try {
+      const r = await buscar();
+      if (r.isLatest && r.version) {
+        versionWa = { version: r.version, hasta: Date.now() + 6 * 3600_000 };
+        console.log(`[wa] versión de WhatsApp Web: ${r.version.join(".")}`);
+        return r.version;
+      }
+    } catch {
+      // se prueba la otra fuente
+    }
+  }
+  return versionWa?.version; // sin internet para preguntar: la última conocida, o la de fábrica
+}
 
 const logger = pino({ level: process.env.WA_LOG_LEVEL ?? "warn" });
 
@@ -154,11 +177,13 @@ export async function iniciarConexion(linea: Linea = 1): Promise<void> {
   cambiarEstado(linea, "CONECTANDO");
 
   const { state, saveCreds } = await usarSesionBd(linea);
+  const version = await versionDeWhatsapp();
   if (miGeneracion !== L.generacion) return; // otro iniciarConexion() ganó mientras leíamos la sesión
 
   const s = makeWASocket({
     auth: { creds: state.creds, keys: makeCacheableSignalKeyStore(state.keys, logger) },
     logger,
+    ...(version ? { version } : {}),
     browser: Browsers.macOS("Chrome"),
     markOnlineOnConnect: false, // así el teléfono del negocio sigue recibiendo notificaciones
     syncFullHistory: false,
@@ -258,6 +283,8 @@ async function manejarCierre(linea: Linea, codigo: number | undefined) {
     soltarSocket(linea);
     return cambiarEstado(linea, "REEMPLAZADA");
   }
+  // 405: WhatsApp no acepta la versión: en el próximo intento se pregunta la vigente
+  if (codigo === 405) versionWa = null;
   // Red, timeouts, 5xx...: reintento sin límite con espera creciente
   soltarSocket(linea);
   L.intentos++;

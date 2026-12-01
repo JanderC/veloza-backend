@@ -14,6 +14,7 @@ import {
   urlComprobanteTransferencia,
   pagarConfirmacionPorOtroMetodo,
   saldarPorOtrosMetodos,
+  confirmacionesSinPagar,
   pagarParteConfirmacion,
   reactivarMovimientoCuentaCorriente,
   avisarClientePorWhatsApp,
@@ -282,7 +283,18 @@ cuentasCorrientesRouter.put("/:id/moneda", requireAuth, requireRole("ADMIN", "AS
   }
 });
 
-// Confirmaciones: lo que el cliente me debe se pagó por otros métodos (no mueve ninguna caja)
+// Confirmaciones: lo que se le debe al cliente, confirmación por confirmación (con la fecha de cada una)
+cuentasCorrientesRouter.get("/:id/sin-pagar", requireAuth, async (req, res, next) => {
+  try {
+    const id = entero(req.params.id);
+    if (id === undefined) return res.status(400).json({ error: "id inválido" });
+    res.json(await confirmacionesSinPagar(id));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Confirmaciones: lo que el cliente me debe (o lo que yo le debo) se pagó por otros métodos (no mueve ninguna caja)
 cuentasCorrientesRouter.post("/:id/saldar-otros-metodos", requireAuth, requireRole("ADMIN", "ASESOR", "CAJERO"), async (req, res, next) => {
   try {
     const id = entero(req.params.id);

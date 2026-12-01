@@ -1480,11 +1480,57 @@ export async function pagarConfirmacionPorOtroMetodo(movimientoId: number, cajaI
  * el pago en su cuenta y queda saldado; no entra ni sale plata de ninguna caja. El pago queda marcado como pagado
  * para que no aparezca en taquilla como algo por entregar.
  */
+/**
+ * Confirmaciones: lo que se le debe al cliente, una por una: las confirmaciones que no se le han pagado (de hoy o de
+ * días atrás), con lo que falta de cada una. Las que Western todavía no confirmó no cuentan.
+ */
+export async function confirmacionesSinPagar(cuentaId: number) {
+  const r = await pool.query(
+    `SELECT mc.id, mc.fecha, mc.descripcion, (mc.monto - mc.pagado_parcial) AS pendiente
+     FROM movimientos_cuenta_corriente mc JOIN cuentas_corrientes cc ON cc.id = mc.cuenta_corriente_id
+     WHERE mc.cuenta_corriente_id = $1 AND cc.modulo = 'CAJA' AND NOT mc.anulado AND mc.reverso_de_id IS NULL AND mc.monto > 0
+       AND mc.pagado_en IS NULL AND COALESCE(mc.estado_confirmacion, 'CONFIRMADA') <> 'EN_PROCESO'
+     ORDER BY mc.fecha, mc.id`,
+    [cuentaId]
+  );
+  return r.rows as { id: number; fecha: string; descripcion: string | null; pendiente: string }[];
+}
+
 export async function saldarPorOtrosMetodos(cuentaId: number, usuarioId: number, montoTexto?: string) {
   const c = (await pool.query(`SELECT id, tercero_id, canal_id, moneda_id, modulo, saldo_actual FROM cuentas_corrientes WHERE id = $1`, [cuentaId])).rows[0];
   if (!c) throw errorHttp("Cuenta no encontrada", 404);
   if (c.modulo !== "CAJA") throw errorHttp("Esto es solo para Confirmaciones", 400);
   const debe = new Decimal(c.saldo_actual);
+  // yo le debo: cada confirmación sin pagar queda pagada por otros métodos (sin mover ninguna caja)
+  if (debe.gt(0)) {
+    const pendientes = await confirmacionesSinPagar(c.id);
+    if (!pendientes.length) throw errorHttp("No tiene confirmaciones sin pagar: revisá los movimientos", 409);
+    for (const p of pendientes) {
+      const apartada = await pool.query(
+        `UPDATE movimientos_cuenta_corriente SET pagado_en = now(), pagado_por = $2, pagado_medio = 'OTROS' WHERE id = $1 AND pagado_en IS NULL AND NOT anulado RETURNING id`,
+        [p.id, usuarioId]
+      );
+      if (!apartada.rows[0]) continue; // otro la pagó mientras tanto
+      try {
+        const referencia = String(p.descripcion ?? "").split(" · ")[1];
+        const pago = await registrarMovimientoCuentaCorriente({
+          cuentaId: c.id,
+          terceroId: c.tercero_id,
+          canalId: c.canal_id,
+          monedaId: c.moneda_id,
+          tipo: "ABONO",
+          monto: new Decimal(p.pendiente).negated().toFixed(4),
+          descripcion: `Pago por otros métodos (no mueve caja)${referencia ? ` · ${referencia}` : ""}`,
+          usuarioId,
+        });
+        await pool.query(`UPDATE movimientos_cuenta_corriente SET pagado_movimiento_id = $1 WHERE id = $2`, [pago.movimiento.id, p.id]);
+      } catch (err) {
+        await pool.query(`UPDATE movimientos_cuenta_corriente SET pagado_en = NULL, pagado_por = NULL, pagado_medio = NULL WHERE id = $1`, [p.id]);
+        throw err;
+      }
+    }
+    return obtenerCuentaCorriente(c.id);
+  }
   if (debe.gte(0)) throw errorHttp("Este cliente no tiene deuda en esta cuenta", 409);
   const monto = montoTexto ? aDecimal(montoTexto, "El monto") : debe.abs();
   if (monto.lte(0)) throw errorHttp("El monto debe ser mayor a cero", 400);

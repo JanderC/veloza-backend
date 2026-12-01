@@ -9,6 +9,7 @@ import { enviarMensaje } from "./whatsapp/envio";
 import { asegurarChat } from "./whatsapp/mensajes";
 import { claveDeChat, jidDeTelefono, type Linea } from "./whatsapp/transporte";
 import { generarUrlTemporal, subirArchivo } from "./almacenamiento.service";
+import { nombrePropio } from "../utils/nombres";
 
 interface RegistrarMovimientoCCInput {
   // La cuenta exacta: el mismo cliente puede tener cuenta en varios módulos con el mismo medio y moneda. Si no se
@@ -403,7 +404,7 @@ export async function crearCuentaCorriente(input: CrearCuentaInput) {
       throw errorHttp(`Ya existe "${n.nombre.trim()}" en el sistema: usá ese cliente en vez de crearlo de nuevo`, 409);
     } else {
       const r = await pool.query(`INSERT INTO terceros (nombre, identificacion, telefono, tipo) VALUES ($1, $2, $3, $4) RETURNING id`, [
-        n.nombre.trim(),
+        nombrePropio(n.nombre),
         n.identificacion?.trim() || null,
         n.telefono?.trim() || null,
         n.tipo,

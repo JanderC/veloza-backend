@@ -1,6 +1,7 @@
 import * as XLSX from "xlsx";
 import { pool } from "../db/pool";
 import { registrarMovimientoCuentaCorriente } from "./cuentaCorriente.service";
+import { nombrePropio } from "../utils/nombres";
 
 interface FilaPlantilla {
   Tercero?: string;
@@ -33,7 +34,7 @@ async function obtenerOCrearTercero(nombre: string, identificacion: string | nul
 
   const insert = await pool.query(
     `INSERT INTO terceros (nombre, identificacion, tipo) VALUES ($1, $2, $3) RETURNING *`,
-    [nombre, identificacion, tipo]
+    [nombrePropio(nombre), identificacion, tipo]
   );
   return insert.rows[0];
 }

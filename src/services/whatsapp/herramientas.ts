@@ -8,6 +8,7 @@ import { clienteConTelefono } from "../cuentaCorriente.service";
 import type { ConfigWa } from "./config";
 import type { HerramientaIA } from "./ia";
 import { guardarEstadoConversacion, notaInterna, type EstadoConversacion } from "./mensajes";
+import { nombrePropio } from "../../utils/nombres";
 
 // Herramientas del bot con datos REALES del negocio. La IA nunca inventa tasas, montos ni
 // cuentas: los números exactos los manda el SISTEMA en un mensaje aparte (enviarSistema) y
@@ -416,7 +417,7 @@ async function registrarCliente(ctx: ContextoBot, args: Record<string, unknown>)
   }
   const nuevo = await pool.query(
     `INSERT INTO terceros (nombre, identificacion, telefono, tipo) VALUES ($1, $2, $3, 'CLIENTE') RETURNING id`,
-    [nombre, identificacion, ctx.telefono]
+    [nombrePropio(nombre), identificacion, ctx.telefono]
   );
   ctx.terceroId = nuevo.rows[0].id;
   await pool.query(`UPDATE wa_chats SET tercero_id = $1 WHERE jid = $2`, [ctx.terceroId, ctx.jid]);

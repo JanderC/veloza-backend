@@ -4,6 +4,7 @@ import { pool } from "../db/pool";
 import { requireAuth, requireRole } from "../middleware/auth";
 import { obtenerResumenTercero } from "../services/terceroResumen.service";
 import { clienteConTelefono } from "../services/cuentaCorriente.service";
+import { nombrePropio } from "../utils/nombres";
 
 export const tercerosRouter = Router();
 
@@ -23,7 +24,7 @@ tercerosRouter.post("/", requireAuth, requireRole("ADMIN", "ASESOR"), async (req
       `INSERT INTO terceros (nombre, identificacion, telefono, tipo)
        VALUES ($1, $2, $3, $4)
        RETURNING *`,
-      [data.nombre, data.identificacion ?? null, data.telefono ?? null, data.tipo]
+      [nombrePropio(data.nombre), data.identificacion ?? null, data.telefono ?? null, data.tipo]
     );
     res.status(201).json(result.rows[0]);
   } catch (err) {
@@ -131,7 +132,7 @@ tercerosRouter.put("/:id", requireAuth, requireRole("ADMIN", "ASESOR"), async (r
     const result = await pool.query(
       `UPDATE terceros SET nombre = $1, identificacion = $2, telefono = $3, tipo = $4 WHERE id = $5 RETURNING *`,
       [
-        data.nombre ?? tercero.nombre,
+        data.nombre !== undefined ? nombrePropio(data.nombre) : tercero.nombre,
         data.identificacion ?? tercero.identificacion,
         data.telefono ?? tercero.telefono,
         data.tipo ?? tercero.tipo,

@@ -20,7 +20,9 @@ import {
   obtenerTaquilla,
   pagarSolicitud,
   urlComprobanteOperacion,
+  cajaDeTaquilla,
 } from "../services/taquilla.service";
+import { movimientosDeCaja } from "../services/cajaFuerte.service";
 
 // El mismo router atiende todas las taquillas: montado en /taquilla es la 1, en /taquilla-2 la 2, y así con las que se creen.
 export const taquillaRouter = Router();
@@ -110,6 +112,24 @@ taquillaRouter.post("/caja-fuerte", requireAuth, ROLES, async (req, res, next) =
 taquillaRouter.get("/solicitudes/pagadas", requireAuth, ROLES, async (req, res, next) => {
   try {
     res.json(await buscarSolicitudesPagadas(String(req.query.q ?? "")));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Todo lo que entró y salió de la caja de esta taquilla, como hoja de Excel, con buscador (cliente, referencia…)
+taquillaRouter.get("/movimientos-caja", requireAuth, ROLES, async (req, res, next) => {
+  try {
+    const f = z
+      .object({
+        pagina: z.coerce.number().int().min(1).optional(),
+        porPagina: z.coerce.number().int().min(5).max(100).optional(),
+        moneda: z.enum(["USD", "COP", "EUR"]).optional(),
+        tipo: z.enum(["INGRESO", "EGRESO"]).optional(),
+        buscar: z.string().max(100).optional(),
+      })
+      .parse(req.query);
+    res.json(await t(req, async () => movimientosDeCaja((await cajaDeTaquilla()).id, f)));
   } catch (err) {
     next(err);
   }

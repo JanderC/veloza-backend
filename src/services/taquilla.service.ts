@@ -33,7 +33,7 @@ export function enTaquilla<T>(numero: number, fn: () => Promise<T>) {
   return taquillaActual.run(numero, fn);
 }
 
-async function cajaDeTaquilla() {
+export async function cajaDeTaquilla() {
   const numero = taquillaActual.getStore() ?? 1;
   const r = await pool.query(`SELECT id, nombre, activo FROM cajas WHERE taquilla_numero = $1`, [numero]);
   if (!r.rows[0]) throw errorHttp(`No hay una caja configurada para la taquilla ${numero}`, 409);

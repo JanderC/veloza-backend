@@ -23,6 +23,7 @@ export interface FiltrosCajaFuerte {
   moneda?: CodigoMoneda;
   tipo?: "INGRESO" | "EGRESO";
   cajaId?: number; // ver los movimientos de otra caja (por defecto, los de la Caja Fuerte)
+  buscar?: string; // cliente, referencia, descripción o quién lo hizo
 }
 
 /**
@@ -31,8 +32,6 @@ export interface FiltrosCajaFuerte {
  */
 export async function obtenerCajaFuerte(filtros: FiltrosCajaFuerte = {}) {
   const caja = await cajaFuerte();
-  const porPagina = Math.min(100, Math.max(5, Math.trunc(filtros.porPagina ?? 10)));
-  const pagina = Math.max(1, Math.trunc(filtros.pagina ?? 1));
   const codigos = MONEDAS_CAJA_FUERTE as unknown as string[];
 
   const saldos = await pool.query(
@@ -69,34 +68,7 @@ export async function obtenerCajaFuerte(filtros: FiltrosCajaFuerte = {}) {
   if (filtros.cajaId && !vista) throw errorHttp("Caja no encontrada", 404);
   const cajaMovimientos = vista ? { id: vista.id as number, nombre: vista.nombre as string } : caja;
 
-  // Los movimientos de la caja en esas tres monedas; los filtros solo eligen cuáles se listan
-  const BASE = `
-    WITH m AS (
-      SELECT k.id, k.tipo::text AS tipo, k.monto, k.saldo_anterior, k.saldo_nuevo, k.created_at, k.observacion, mo.codigo,
-             u.nombre AS usuario_nombre, t.tipo::text AS transaccion_tipo, t.observacion AS transaccion_observacion,
-             co.nombre AS caja_origen, cd.nombre AS caja_destino
-      FROM movimientos_caja k
-      JOIN monedas mo ON mo.id = k.moneda_id
-      LEFT JOIN usuarios u ON u.id = k.usuario_id
-      LEFT JOIN transacciones t ON t.id = k.transaccion_id
-      LEFT JOIN cajas co ON co.id = t.caja_id
-      LEFT JOIN cajas cd ON cd.id = t.caja_destino_id
-      WHERE k.caja_id = $1 AND mo.codigo = ANY($2::text[])
-    )`;
-  const FILTRO = `($3::text IS NULL OR codigo = $3) AND ($4::text IS NULL OR tipo = $4)`;
-  const parametros = [cajaMovimientos.id, codigos, filtros.moneda ?? null, filtros.tipo ?? null];
-  const total = Number((await pool.query(`${BASE} SELECT count(*) AS n FROM m WHERE ${FILTRO}`, parametros)).rows[0].n);
-  const paginas = Math.max(1, Math.ceil(total / porPagina));
-  const actual = Math.min(pagina, paginas);
-  // cómo quedó cada saldo después del movimiento: el último saldo_nuevo de esa moneda hasta ahí
-  const saldoTras = (codigo: string) => `(SELECT x.saldo_nuevo FROM m x WHERE x.codigo = '${codigo}' AND x.id <= p.id ORDER BY x.id DESC LIMIT 1)`;
-  const filas = await pool.query(
-    `${BASE}
-     SELECT p.*, ${saldoTras("USD")} AS saldo_usd, ${saldoTras("COP")} AS saldo_cop, ${saldoTras("EUR")} AS saldo_eur
-     FROM (SELECT * FROM m WHERE ${FILTRO} ORDER BY id DESC LIMIT $5 OFFSET $6) p
-     ORDER BY p.id DESC`,
-    [...parametros, porPagina, (actual - 1) * porPagina]
-  );
+  const libro = await movimientosDeCaja(cajaMovimientos.id, filtros);
 
   const fijo = (v: unknown) => new Decimal((v as string | null) ?? 0).toFixed(4);
   return {
@@ -107,27 +79,7 @@ export async function obtenerCajaFuerte(filtros: FiltrosCajaFuerte = {}) {
       const de = (tipo: string) => fijo(hoy.rows.find((h) => h.codigo === s.codigo && h.tipo === tipo)?.total);
       return { codigo: s.codigo as CodigoMoneda, decimales: Number(s.decimales), monto: fijo(s.monto), entroHoy: de("INGRESO"), salioHoy: de("EGRESO") };
     }),
-    movimientos: filas.rows.map((f) => ({
-      id: f.id as number,
-      fecha: f.created_at as Date,
-      tipo: f.tipo as "INGRESO" | "EGRESO",
-      codigo: f.codigo as CodigoMoneda,
-      monto: fijo(f.monto),
-      // de dónde vino o a dónde fue: lo escrito al cargarlo, o la transferencia que lo generó
-      concepto:
-        (f.observacion as string | null) ??
-        (f.transaccion_tipo === "TRANSFERENCIA_INTERNA"
-          ? `${f.transaccion_observacion ?? "Transferencia"} · ${f.tipo === "INGRESO" ? `desde ${f.caja_origen ?? "otra caja"}` : `hacia ${f.caja_destino ?? "otra caja"}`}`
-          : f.transaccion_tipo === "FONDEO"
-            ? (f.transaccion_observacion ?? "Fondeo")
-            : (f.transaccion_observacion ?? "Ajuste de saldo")),
-      manual: f.transaccion_tipo == null,
-      usuario: (f.usuario_nombre as string | null) ?? "—",
-      saldoUsd: f.saldo_usd != null ? fijo(f.saldo_usd) : null,
-      saldoCop: f.saldo_cop != null ? fijo(f.saldo_cop) : null,
-      saldoEur: f.saldo_eur != null ? fijo(f.saldo_eur) : null,
-    })),
-    paginacion: { pagina: actual, porPagina, total, paginas },
+    ...libro,
   };
 }
 
@@ -170,4 +122,116 @@ export async function registrarMovimientoCajaFuerte(input: { tipo: "INGRESO" | "
   } finally {
     client.release();
   }
+}
+
+/**
+ * Los movimientos de una caja como hoja de Excel (los más nuevos primero): fecha y hora, cliente, qué fue, si entró
+ * o salió, la moneda, la tasa y cómo quedó el saldo. El cliente y la tasa salen de lo que generó el movimiento: un
+ * movimiento de un cliente (confirmación pagada, abono, préstamo) o una compra/venta de ventanilla.
+ * buscar: por cliente, referencia, descripción o quién lo hizo, en todo el historial.
+ */
+export async function movimientosDeCaja(cajaId: number, filtros: Omit<FiltrosCajaFuerte, "cajaId"> = {}) {
+  const porPagina = Math.min(100, Math.max(5, Math.trunc(filtros.porPagina ?? 10)));
+  const pagina = Math.max(1, Math.trunc(filtros.pagina ?? 1));
+  const codigos = MONEDAS_CAJA_FUERTE as unknown as string[];
+  const BASE = `
+    WITH m AS (
+      SELECT k.id, k.tipo::text AS tipo, k.monto, k.saldo_nuevo, k.created_at, k.observacion, k.referencia AS ref_caja, mo.codigo,
+             u.nombre AS usuario_nombre, t.tipo::text AS transaccion_tipo, t.observacion AS transaccion_observacion,
+             co.nombre AS caja_origen, cd.nombre AS caja_destino,
+             cc.cliente AS cc_cliente, cc.modulo AS cc_modulo, cc.descripcion AS cc_descripcion,
+             COALESCE(orig.descripcion, cc.descripcion) AS cc_detalle,
+             COALESCE(orig.tasa, cc.tasa) AS cc_tasa, COALESCE(orig.cantidad_base, cc.cantidad_base) AS cc_cantidad,
+             COALESCE(orig.moneda_base, cc.moneda_base) AS cc_moneda_base, COALESCE(orig.tasa_es_porcentaje, cc.tasa_es_porcentaje) AS cc_pct,
+             op.cliente_nombre AS op_cliente, op.descripcion AS op_descripcion, op.tipo AS op_tipo, op.cantidad AS op_cantidad,
+             op.moneda_operacion AS op_moneda, op.tasa AS op_tasa, op.divide AS op_divide, op.comision_pct AS op_comision, op.medio AS op_medio
+      FROM movimientos_caja k
+      JOIN monedas mo ON mo.id = k.moneda_id
+      LEFT JOIN usuarios u ON u.id = k.usuario_id
+      LEFT JOIN transacciones t ON t.id = k.transaccion_id
+      LEFT JOIN cajas co ON co.id = t.caja_id
+      LEFT JOIN cajas cd ON cd.id = t.caja_destino_id
+      LEFT JOIN LATERAL (
+        SELECT mc.id, mc.descripcion, mc.tasa, mc.cantidad_base, mc.tasa_es_porcentaje, mb.codigo AS moneda_base, te.nombre AS cliente, c2.modulo::text AS modulo
+        FROM movimientos_cuenta_corriente mc
+        JOIN cuentas_corrientes c2 ON c2.id = mc.cuenta_corriente_id
+        JOIN terceros te ON te.id = c2.tercero_id
+        LEFT JOIN monedas mb ON mb.id = mc.moneda_base_id
+        WHERE mc.movimiento_caja_id = k.id ORDER BY mc.id LIMIT 1
+      ) cc ON true
+      -- el pago de una confirmación: la operación original trae la referencia y la tasa
+      LEFT JOIN LATERAL (
+        SELECT o.descripcion, o.tasa, o.cantidad_base, o.tasa_es_porcentaje, mb.codigo AS moneda_base
+        FROM movimientos_cuenta_corriente o LEFT JOIN monedas mb ON mb.id = o.moneda_base_id
+        WHERE cc.id IS NOT NULL AND o.pagado_movimiento_id = cc.id ORDER BY o.id LIMIT 1
+      ) orig ON true
+      -- compra o venta de ventanilla: se mueve la caja en la misma transacción en que se carga o se confirma
+      LEFT JOIN LATERAL (
+        SELECT o.* FROM operaciones_taquilla o
+        WHERE cc.id IS NULL AND k.transaccion_id IS NULL AND k.observacion IS NULL AND o.caja_id = k.caja_id
+          AND (o.confirmado_en = k.created_at OR o.created_at = k.created_at)
+        ORDER BY o.id LIMIT 1
+      ) op ON true
+      WHERE k.caja_id = $1 AND mo.codigo = ANY($2::text[])
+    )`;
+  const buscar = (filtros.buscar ?? "").trim();
+  const FILTRO = `($3::text IS NULL OR codigo = $3) AND ($4::text IS NULL OR tipo = $4)
+    AND ($5::text IS NULL OR concat_ws(' ', cc_cliente, op_cliente, cc_detalle, op_descripcion, observacion, ref_caja, transaccion_observacion, usuario_nombre) ILIKE '%' || $5 || '%')`;
+  const parametros = [cajaId, codigos, filtros.moneda ?? null, filtros.tipo ?? null, buscar || null];
+  const total = Number((await pool.query(`${BASE} SELECT count(*) AS n FROM m WHERE ${FILTRO}`, parametros)).rows[0].n);
+  const paginas = Math.max(1, Math.ceil(total / porPagina));
+  const actual = Math.min(pagina, paginas);
+  // cómo quedó cada saldo después del movimiento: el último saldo_nuevo de esa moneda hasta ahí
+  const saldoTras = (codigo: string) =>
+    `(SELECT x.saldo_nuevo FROM movimientos_caja x JOIN monedas xm ON xm.id = x.moneda_id WHERE x.caja_id = $1 AND xm.codigo = '${codigo}' AND x.id <= p.id ORDER BY x.id DESC LIMIT 1)`;
+  const filas = await pool.query(
+    `${BASE}
+     SELECT p.*, ${saldoTras("USD")} AS saldo_usd, ${saldoTras("COP")} AS saldo_cop, ${saldoTras("EUR")} AS saldo_eur
+     FROM (SELECT * FROM m WHERE ${FILTRO} ORDER BY id DESC LIMIT $6 OFFSET $7) p
+     ORDER BY p.id DESC`,
+    [...parametros, porPagina, (actual - 1) * porPagina]
+  );
+
+  const fijo = (v: unknown) => new Decimal((v as string | null) ?? 0).toFixed(4);
+  const numero = (v: unknown) => (v == null ? null : new Decimal(v as string).toString());
+  return {
+    movimientos: filas.rows.map((f) => {
+      const deCliente = f.cc_cliente != null;
+      const deVentanilla = !deCliente && f.op_tipo != null;
+      // la operación que generó el movimiento: cuánto, en qué moneda y a qué tasa
+      const operacion = deVentanilla
+        ? { cantidad: numero(f.op_cantidad), moneda: (f.op_moneda as string | null) ?? null, tasa: numero(f.op_tasa), divide: !!f.op_divide, comisionPct: numero(f.op_comision) }
+        : deCliente && f.cc_cantidad != null
+          ? { cantidad: numero(f.cc_cantidad)?.replace(/^-/, "") ?? null, moneda: (f.cc_moneda_base as string | null) ?? null, tasa: f.cc_pct ? null : numero(f.cc_tasa), divide: false, comisionPct: f.cc_pct ? numero(new Decimal(f.cc_tasa).times(100)) : null }
+          : null;
+      return {
+        id: f.id as number,
+        fecha: f.created_at as Date,
+        tipo: f.tipo as "INGRESO" | "EGRESO",
+        codigo: f.codigo as CodigoMoneda,
+        monto: fijo(f.monto),
+        cliente: ((f.cc_cliente ?? f.op_cliente) as string | null) ?? null,
+        // de dónde vino o a dónde fue: lo escrito al cargarlo, lo del cliente, o la transferencia que lo generó
+        concepto:
+          (f.observacion as string | null) ??
+          (deCliente
+            ? ((f.cc_detalle as string | null) ?? "Movimiento de cliente")
+            : deVentanilla
+              ? `Ventanilla${f.op_descripcion ? ` · ${f.op_descripcion}` : ""}`
+              : f.transaccion_tipo === "TRANSFERENCIA_INTERNA"
+                ? `${f.transaccion_observacion ?? "Transferencia"} · ${f.tipo === "INGRESO" ? `desde ${f.caja_origen ?? "otra caja"}` : `hacia ${f.caja_destino ?? "otra caja"}`}`
+                : f.transaccion_tipo === "FONDEO"
+                  ? (f.transaccion_observacion ?? "Fondeo")
+                  : (f.transaccion_observacion ?? "Ajuste de saldo")),
+        origen: (deCliente ? "CLIENTE" : deVentanilla ? "VENTANILLA" : f.transaccion_tipo === "TRANSFERENCIA_INTERNA" ? "ENTRE_CAJAS" : "MANUAL") as "CLIENTE" | "VENTANILLA" | "ENTRE_CAJAS" | "MANUAL",
+        operacion,
+        manual: f.transaccion_tipo == null && !deCliente && !deVentanilla,
+        usuario: (f.usuario_nombre as string | null) ?? "—",
+        saldoUsd: f.saldo_usd != null ? fijo(f.saldo_usd) : null,
+        saldoCop: f.saldo_cop != null ? fijo(f.saldo_cop) : null,
+        saldoEur: f.saldo_eur != null ? fijo(f.saldo_eur) : null,
+      };
+    }),
+    paginacion: { pagina: actual, porPagina, total, paginas },
+  };
 }

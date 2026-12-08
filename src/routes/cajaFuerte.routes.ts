@@ -14,6 +14,7 @@ const filtrosSchema = z.object({
   moneda: z.enum(["USD", "COP", "EUR"]).optional(),
   tipo: z.enum(["INGRESO", "EGRESO"]).optional(),
   cajaId: z.coerce.number().int().optional(),
+  buscar: z.string().max(100).optional(),
 });
 
 // Saldos en dólares, pesos y euros, lo de hoy y los movimientos paginados

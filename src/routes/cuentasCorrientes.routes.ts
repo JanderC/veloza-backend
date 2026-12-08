@@ -31,6 +31,7 @@ import {
   cerrarDiaCuentaCorriente,
   configurarCobroCuenta,
   confirmarMovimiento,
+  pagarBolivaresPorTransferencia,
   crearCanal,
   crearCuentaCorriente,
   eliminarCuentaCorriente,
@@ -612,6 +613,8 @@ const movimientoSchema = z.object({
   comisionIncluida: z.boolean().optional(),
   canalMovimientoId: z.number().int().optional(),
   estadoConfirmacion: z.enum(["EN_PROCESO", "CONFIRMADA"]).optional(),
+  // se le paga enseguida desde una cuenta de la empresa (lo hace la pantalla después): no se da por pagada sola
+  pagoAparte: z.boolean().optional(),
   cuentaDestino: z.string().max(120).optional(),
   // Confirmaciones: las transferencias con que se armó el movimiento
   transferencias: z
@@ -715,8 +718,10 @@ cuentasCorrientesRouter.post(
   requireRole("ADMIN", "ASESOR", "CAJERO"),
   async (req, res, next) => {
     try {
-      const data = movimientoSchema.parse(req.body);
+      const { pagoAparte, ...data } = movimientoSchema.parse(req.body);
       const resultado = await registrarMovimientoCuentaCorriente({ ...data, usuarioId: req.user!.id });
+      // Confirmaciones en bolívares: se le transfiere, no se retira en taquilla. Queda pagada y sin deuda.
+      if (!pagoAparte) await pagarBolivaresPorTransferencia(resultado.movimiento.id, req.user!.id);
       res.status(201).json(resultado);
     } catch (err) {
       next(err);

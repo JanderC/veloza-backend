@@ -1204,7 +1204,51 @@ export async function confirmarMovimiento(movimientoId: number, usuarioId?: numb
     [movimientoId, usuarioId ?? null, cajaId ?? null]
   );
   if (!r.rows[0]) throw errorHttp("Ese movimiento no está en proceso de confirmación", 409);
+  // si era en bolívares, ya confirmada se da por pagada (se le transfiere)
+  await pagarBolivaresPorTransferencia(movimientoId, usuarioId ?? null);
   return { id: movimientoId, estado_confirmacion: "CONFIRMADA" as const };
+}
+
+/**
+ * Confirmaciones en bolívares: los bolívares no se retiran en efectivo en taquilla, se le transfieren al cliente.
+ * Una confirmación en Bs (cuenta en VES) que entra confirmada queda pagada en ese momento: se marca pagada por
+ * otros métodos y se registra el pago, así el cliente no queda con saldo ni aparece en taquilla. No mueve ninguna
+ * caja (si se paga desde una cuenta de la empresa, eso lo hace "Pagar con", que no pasa por aquí).
+ */
+export async function pagarBolivaresPorTransferencia(movimientoId: number, usuarioId: number | null) {
+  const m = (
+    await pool.query(
+      `SELECT mc.id, mc.monto, mc.descripcion, cc.id AS cuenta_id, cc.tercero_id, cc.canal_id, cc.moneda_id
+       FROM movimientos_cuenta_corriente mc JOIN cuentas_corrientes cc ON cc.id = mc.cuenta_corriente_id JOIN monedas mo ON mo.id = cc.moneda_id
+       WHERE mc.id = $1 AND cc.modulo = 'CAJA' AND mo.codigo = 'VES' AND mc.monto > 0 AND mc.pagado_en IS NULL AND NOT mc.anulado
+         AND mc.reverso_de_id IS NULL AND COALESCE(mc.estado_confirmacion, 'CONFIRMADA') <> 'EN_PROCESO'`,
+      [movimientoId]
+    )
+  ).rows[0];
+  if (!m || usuarioId == null) return false;
+  const apartada = await pool.query(
+    `UPDATE movimientos_cuenta_corriente SET pagado_en = now(), pagado_por = $2, pagado_medio = 'OTROS' WHERE id = $1 AND pagado_en IS NULL RETURNING id`,
+    [m.id, usuarioId]
+  );
+  if (!apartada.rows[0]) return false;
+  try {
+    const referencia = String(m.descripcion ?? "").split(" · ")[1];
+    const pago = await registrarMovimientoCuentaCorriente({
+      cuentaId: m.cuenta_id,
+      terceroId: m.tercero_id,
+      canalId: m.canal_id,
+      monedaId: m.moneda_id,
+      tipo: "ABONO",
+      monto: new Decimal(m.monto).negated().toFixed(4),
+      descripcion: `Pago por transferencia en bolívares (no se retira en taquilla)${referencia ? ` · ${referencia}` : ""}`,
+      usuarioId,
+    });
+    await pool.query(`UPDATE movimientos_cuenta_corriente SET pagado_movimiento_id = $1 WHERE id = $2`, [pago.movimiento.id, m.id]);
+    return true;
+  } catch (err) {
+    await pool.query(`UPDATE movimientos_cuenta_corriente SET pagado_en = NULL, pagado_por = NULL, pagado_medio = NULL WHERE id = $1`, [m.id]);
+    throw err;
+  }
 }
 
 /** Un error no se borra: se registra el movimiento contrario (y el de caja, si lo hubo). */

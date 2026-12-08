@@ -395,11 +395,16 @@ export async function crearCuentaCorriente(input: CrearCuentaInput) {
       !delTelefono && cedula && /\d/.test(cedula)
         ? (
             await pool.query(
-              `SELECT id FROM terceros WHERE identificacion = $1 OR regexp_replace(identificacion, '\\D', '', 'g') = regexp_replace($1, '\\D', '', 'g') ORDER BY activo DESC, id LIMIT 1`,
-              [cedula]
+              `SELECT id, nombre, ${NOMBRE_NORMALIZADO} = ${normalizarSql("$2")} AS mismo_nombre FROM terceros
+                WHERE identificacion = $1 OR regexp_replace(identificacion, '\\D', '', 'g') = regexp_replace($1, '\\D', '', 'g')
+                ORDER BY activo DESC, id LIMIT 1`,
+              [cedula, n.nombre.trim()]
             )
           ).rows[0]
         : null;
+    // ...pero solo si es la misma persona: con otro nombre es un error de tipeo, no se mezcla con ese cliente
+    if (deLaCedula && !deLaCedula.mismo_nombre)
+      throw errorHttp(`La cédula ${cedula} ya está registrada a nombre de ${deLaCedula.nombre}. Revisá la cédula o dejala vacía.`, 409);
     if (deLaCedula) usarExistente = true;
     const repetido = delTelefono
       ? { rows: [delTelefono] }

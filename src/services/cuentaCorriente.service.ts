@@ -389,13 +389,33 @@ export async function crearCuentaCorriente(input: CrearCuentaInput) {
     // crea otro: se usa ese cliente y se le abre su cuenta aquí.
     const delTelefono = await clienteConTelefono(n.telefono);
     if (delTelefono) usarExistente = true;
+    // ...y la cédula también: una cédula es de una sola persona (antes chocaba con "terceros_identificacion_key")
+    const cedula = n.identificacion?.trim() || null;
+    const deLaCedula =
+      !delTelefono && cedula && /\d/.test(cedula)
+        ? (
+            await pool.query(
+              `SELECT id FROM terceros WHERE identificacion = $1 OR regexp_replace(identificacion, '\\D', '', 'g') = regexp_replace($1, '\\D', '', 'g') ORDER BY activo DESC, id LIMIT 1`,
+              [cedula]
+            )
+          ).rows[0]
+        : null;
+    if (deLaCedula) usarExistente = true;
     const repetido = delTelefono
       ? { rows: [delTelefono] }
+      : deLaCedula
+      ? { rows: [deLaCedula] }
       : await pool.query(`SELECT id FROM terceros WHERE ${NOMBRE_NORMALIZADO} = ${normalizarSql("$1")} AND activo ORDER BY id LIMIT 1`, [n.nombre.trim()]);
     if (repetido.rows[0] && usarExistente) {
       // es el mismo cliente (ya se preguntó en la pantalla). Se le completan el teléfono y la cédula si faltaban.
       terceroId = repetido.rows[0].id as number;
-      await pool.query(`UPDATE terceros SET telefono = COALESCE(NULLIF(telefono, ''), $1), identificacion = COALESCE(NULLIF(identificacion, ''), $2) WHERE id = $3`, [
+      // (la cédula solo se completa si no es de otro cliente; y si estaba eliminado, vuelve a estar activo)
+      await pool.query(
+        `UPDATE terceros SET telefono = COALESCE(NULLIF(telefono, ''), $1),
+           identificacion = COALESCE(NULLIF(identificacion, ''), CASE WHEN EXISTS (SELECT 1 FROM terceros x WHERE x.identificacion = $2 AND x.id <> $3) THEN NULL ELSE $2 END),
+           activo = true
+         WHERE id = $3`,
+        [
         n.telefono?.trim() || null,
         n.identificacion?.trim() || null,
         terceroId,

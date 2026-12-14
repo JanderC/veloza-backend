@@ -204,84 +204,155 @@ async function leerConGroq(clave: string, imagen: Buffer, mime: string): Promise
 }
 
 // ---------- Lectura con Google AI Studio (Gemini) ----------
-// Se activa con GEMINI_API_KEY en el servidor (la clave de aistudio.google.com). COMPROBANTES_GEMINI_MODELO cambia el modelo.
+// Se activa con GEMINI_API_KEY en el servidor (la clave de aistudio.google.com). COMPROBANTES_GEMINI_MODELO pone otro modelo primero.
+// Los "lite" leen un comprobante en 1-4 segundos, pero a veces uno se queda pegado o está saturado: por eso van en carrera
+// (si el primero no contesta en ESCALON_MS arranca el siguiente a la par y gana el que llegue primero).
 const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta";
-const MODELOS_GEMINI = [process.env.COMPROBANTES_GEMINI_MODELO, "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash"].filter((m): m is string => !!m);
+const MODELOS_GEMINI = [process.env.COMPROBANTES_GEMINI_MODELO, "gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-2.5-flash", "gemini-flash-lite-latest"].filter(
+  (m): m is string => !!m
+);
+const ESCALON_MS = 3_500;
+// la pantalla espera 14 s a la IA: el servidor contesta antes (con lo leído o con el error)
+const TOPE_GEMINI_MS = 13_000;
 let geminiPausadoHasta = 0;
 let modeloGeminiQueFunciona: string | null = null;
+// modelo → hasta cuándo no se le pide (cupo agotado, saturado, dado de baja)
+const modeloPausadoHasta = new Map<string, number>();
+// modelos que no aceptan la configuración de "pensar": se les pide sin ella
+const sinConfigPensar = new Set<string>();
+
+class FalloGemini extends Error {
+  constructor(
+    mensaje: string,
+    readonly deLaClave = false
+  ) {
+    super(mensaje);
+  }
+}
 
 /** Los modelos "flash" que ofrece la cuenta de Google, por si los que vienen por defecto fueron dados de baja. */
 async function modelosDeGemini(clave: string): Promise<string[]> {
   try {
-    const res = await fetch(`${GEMINI_URL}/models?pageSize=200`, { headers: { "x-goog-api-key": clave }, signal: AbortSignal.timeout(8_000) });
+    const res = await fetch(`${GEMINI_URL}/models?pageSize=200`, { headers: { "x-goog-api-key": clave }, signal: AbortSignal.timeout(5_000) });
     if (!res.ok) return [];
     const lista = ((await res.json()) as { models?: { name: string; supportedGenerationMethods?: string[] }[] }).models ?? [];
     return lista
       .filter((m) => m.supportedGenerationMethods?.includes("generateContent"))
       .map((m) => m.name.replace(/^models\//, ""))
       .filter((id) => /^gemini-.*flash/i.test(id) && !/image|tts|audio|live|thinking|preview|exp/i.test(id))
-      .sort()
-      .reverse();
+      .sort((a, b) => Number(/lite/.test(b)) - Number(/lite/.test(a)) || b.localeCompare(a));
   } catch {
     return [];
   }
 }
 
+// "pensar" apagado o al mínimo: para copiar datos de una imagen no hace falta y es lo que más demora
+function configPensar(modelo: string): Record<string, unknown> | null {
+  if (sinConfigPensar.has(modelo)) return null;
+  if (/2\.5-flash/.test(modelo)) return { thinkingBudget: 0 };
+  if (/lite/.test(modelo)) return { thinkingLevel: "minimal" };
+  if (/gemini-3|latest/.test(modelo)) return { thinkingLevel: "low" };
+  return null;
+}
+
+async function pedirAGemini(clave: string, modelo: string, imagen: { mime_type: string; data: string }, senal: AbortSignal): Promise<Record<string, unknown>> {
+  const pensar = configPensar(modelo);
+  const res = await fetch(`${GEMINI_URL}/models/${encodeURIComponent(modelo)}:generateContent`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "x-goog-api-key": clave },
+    body: JSON.stringify({
+      contents: [{ role: "user", parts: [{ text: INSTRUCCIONES }, { inline_data: imagen }] }],
+      generationConfig: { temperature: 0, maxOutputTokens: 1024, responseMimeType: "application/json", ...(pensar ? { thinkingConfig: pensar } : {}) },
+    }),
+    signal: senal,
+  });
+  const cuerpo = await res.text();
+  if (!res.ok) {
+    if (res.status === 400 && pensar && /thinking/i.test(cuerpo)) {
+      sinConfigPensar.add(modelo);
+      return pedirAGemini(clave, modelo, imagen, senal);
+    }
+    const mensaje = `Gemini ${modelo} ${res.status}: ${cuerpo.replace(/\s+/g, " ").slice(0, 160)}`;
+    console.warn(`[comprobantes] falló ${mensaje}`);
+    if (res.status === 401 || res.status === 403) throw new FalloGemini(`Google AI rechazó la conexión (${res.status}): revisá GEMINI_API_KEY`, true);
+    // dado de baja: no se vuelve a pedir en el día; sin cupo: 15 min; saturado: 1 min
+    const pausa = res.status === 404 ? 24 * 60 * 60_000 : res.status === 429 ? 15 * 60_000 : res.status >= 500 ? 60_000 : 0;
+    if (pausa) modeloPausadoHasta.set(modelo, Date.now() + pausa);
+    throw new FalloGemini(mensaje);
+  }
+  try {
+    const partes = (JSON.parse(cuerpo).candidates?.[0]?.content?.parts ?? []) as { text?: string; thought?: boolean }[];
+    const texto = partes
+      .filter((p) => !p.thought)
+      .map((p) => p.text ?? "")
+      .join("")
+      .trim()
+      .replace(/^```(?:json)?\s*|\s*```$/g, "");
+    const leido: unknown = JSON.parse(texto);
+    const objeto = Array.isArray(leido) ? leido[0] : leido;
+    if (objeto && typeof objeto === "object") return objeto as Record<string, unknown>;
+  } catch {
+    // abajo
+  }
+  throw new FalloGemini(`Gemini ${modelo}: no devolvió datos legibles`);
+}
+
 async function leerConGemini(clave: string, imagen: Buffer, mime: string): Promise<Record<string, unknown>> {
   if (Date.now() < geminiPausadoHasta) throw errorHttp("La lectura con IA no está disponible en este momento", 501);
-  let ultimo = "sin respuesta";
-  const candidatos = [...new Set([modeloGeminiQueFunciona, ...MODELOS_GEMINI].filter((m): m is string => !!m))];
-  let descubiertos = false;
-  for (let i = 0; i < candidatos.length || !descubiertos; i++) {
-    if (i >= candidatos.length) {
-      descubiertos = true;
-      const nuevos = (await modelosDeGemini(clave)).filter((m) => !candidatos.includes(m)).slice(0, 3);
-      if (!nuevos.length) break;
-      candidatos.push(...nuevos);
+  const libre = (m: string) => (modeloPausadoHasta.get(m) ?? 0) <= Date.now();
+  // el que contestó la última vez va primero; los que están en pausa no
+  let cola = [...new Set([modeloGeminiQueFunciona, ...MODELOS_GEMINI].filter((m): m is string => !!m))].filter(libre);
+  if (cola.length < 2) cola = [...new Set([...cola, ...(await modelosDeGemini(clave)).filter(libre)])].slice(0, 4);
+  if (!cola.length) throw errorHttp("La IA no pudo leer la imagen: los modelos de Google están sin cupo o saturados", 502);
+  const datos = { mime_type: mime, data: imagen.toString("base64") };
+  const corte = new AbortController();
+
+  return new Promise((resolver, rechazar) => {
+    let siguiente = 0;
+    let enCurso = 0;
+    let terminado = false;
+    let ultimo = "sin respuesta";
+    let escalon: NodeJS.Timeout | undefined;
+    const tope = setTimeout(() => cerrar(null, errorHttp(`La IA no pudo leer la imagen: tardó más de ${TOPE_GEMINI_MS / 1000} s`, 502)), TOPE_GEMINI_MS);
+    function cerrar(leido: Record<string, unknown> | null, error?: Error) {
+      if (terminado) return;
+      terminado = true;
+      clearTimeout(tope);
+      clearTimeout(escalon);
+      corte.abort(); // los que siguen corriendo se cortan
+      if (leido) resolver(leido);
+      else rechazar(error ?? errorHttp(`La IA no pudo leer la imagen: ${ultimo}`, 502));
     }
-    const modelo = candidatos[i]!;
-    let res: Response;
-    try {
-      res = await fetch(`${GEMINI_URL}/models/${encodeURIComponent(modelo)}:generateContent`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": clave },
-        body: JSON.stringify({
-          contents: [{ role: "user", parts: [{ text: INSTRUCCIONES }, { inline_data: { mime_type: mime, data: imagen.toString("base64") } }] }],
-          // en 2.5 flash se apaga el "pensar": más rápido y no se come los tokens de la respuesta
-          generationConfig: { temperature: 0, maxOutputTokens: 2048, responseMimeType: "application/json", ...(/2\.5-flash/.test(modelo) ? { thinkingConfig: { thinkingBudget: 0 } } : {}) },
-        }),
-        signal: AbortSignal.timeout(15_000),
-      });
-    } catch (e) {
-      ultimo = (e as Error).message;
-      continue;
-    }
-    const cuerpo = await res.text();
-    if (!res.ok) {
-      ultimo = `Gemini ${res.status}: ${cuerpo.slice(0, 200)}`;
-      console.warn(`[comprobantes] falló ${modelo}: ${ultimo}`);
-      if (res.status === 401 || res.status === 403) {
-        geminiPausadoHasta = Date.now() + 10 * 60_000;
-        throw errorHttp(`Google AI rechazó la conexión (${res.status}): revisá GEMINI_API_KEY`, 501);
+    function lanzar() {
+      clearTimeout(escalon);
+      if (terminado) return;
+      if (siguiente >= cola.length) {
+        if (enCurso === 0) cerrar(null);
+        return;
       }
-      // 404 modelo dado de baja, 429/503 saturado: se prueba el siguiente
-      continue;
+      const modelo = cola[siguiente++]!;
+      enCurso++;
+      // si este se demora, el siguiente arranca a la par
+      escalon = setTimeout(lanzar, ESCALON_MS);
+      pedirAGemini(clave, modelo, datos, corte.signal).then(
+        (leido) => {
+          modeloGeminiQueFunciona = modelo;
+          cerrar(leido);
+        },
+        (e: unknown) => {
+          enCurso--;
+          if (terminado) return;
+          ultimo = (e as Error).message;
+          if (e instanceof FalloGemini && e.deLaClave) {
+            geminiPausadoHasta = Date.now() + 10 * 60_000;
+            return cerrar(null, errorHttp(e.message, 501));
+          }
+          lanzar(); // falló: el siguiente sin esperar
+        }
+      );
     }
-    try {
-      const partes = (JSON.parse(cuerpo).candidates?.[0]?.content?.parts ?? []) as { text?: string }[];
-      const texto = partes.map((p) => p.text ?? "").join("").trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
-      const leido: unknown = JSON.parse(texto);
-      const objeto = Array.isArray(leido) ? leido[0] : leido;
-      if (objeto && typeof objeto === "object") {
-        modeloGeminiQueFunciona = modelo;
-        return objeto as Record<string, unknown>;
-      }
-      ultimo = "la IA no devolvió datos";
-    } catch {
-      ultimo = "la IA no devolvió datos legibles";
-    }
-  }
-  throw errorHttp(`La IA no pudo leer la imagen: ${ultimo}`, 502);
+    lanzar();
+  });
 }
 
 /**

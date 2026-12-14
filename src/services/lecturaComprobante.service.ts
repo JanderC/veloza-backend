@@ -203,13 +203,104 @@ async function leerConGroq(clave: string, imagen: Buffer, mime: string): Promise
   throw errorHttp(`La IA no pudo leer la imagen: ${ultimo}`, 502);
 }
 
+// ---------- Lectura con Google AI Studio (Gemini) ----------
+// Se activa con GEMINI_API_KEY en el servidor (la clave de aistudio.google.com). COMPROBANTES_GEMINI_MODELO cambia el modelo.
+const GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta";
+const MODELOS_GEMINI = [process.env.COMPROBANTES_GEMINI_MODELO, "gemini-2.5-flash", "gemini-flash-latest", "gemini-2.0-flash"].filter((m): m is string => !!m);
+let geminiPausadoHasta = 0;
+let modeloGeminiQueFunciona: string | null = null;
+
+/** Los modelos "flash" que ofrece la cuenta de Google, por si los que vienen por defecto fueron dados de baja. */
+async function modelosDeGemini(clave: string): Promise<string[]> {
+  try {
+    const res = await fetch(`${GEMINI_URL}/models?pageSize=200`, { headers: { "x-goog-api-key": clave }, signal: AbortSignal.timeout(8_000) });
+    if (!res.ok) return [];
+    const lista = ((await res.json()) as { models?: { name: string; supportedGenerationMethods?: string[] }[] }).models ?? [];
+    return lista
+      .filter((m) => m.supportedGenerationMethods?.includes("generateContent"))
+      .map((m) => m.name.replace(/^models\//, ""))
+      .filter((id) => /^gemini-.*flash/i.test(id) && !/image|tts|audio|live|thinking|preview|exp/i.test(id))
+      .sort()
+      .reverse();
+  } catch {
+    return [];
+  }
+}
+
+async function leerConGemini(clave: string, imagen: Buffer, mime: string): Promise<Record<string, unknown>> {
+  if (Date.now() < geminiPausadoHasta) throw errorHttp("La lectura con IA no está disponible en este momento", 501);
+  let ultimo = "sin respuesta";
+  const candidatos = [...new Set([modeloGeminiQueFunciona, ...MODELOS_GEMINI].filter((m): m is string => !!m))];
+  let descubiertos = false;
+  for (let i = 0; i < candidatos.length || !descubiertos; i++) {
+    if (i >= candidatos.length) {
+      descubiertos = true;
+      const nuevos = (await modelosDeGemini(clave)).filter((m) => !candidatos.includes(m)).slice(0, 3);
+      if (!nuevos.length) break;
+      candidatos.push(...nuevos);
+    }
+    const modelo = candidatos[i]!;
+    let res: Response;
+    try {
+      res = await fetch(`${GEMINI_URL}/models/${encodeURIComponent(modelo)}:generateContent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-goog-api-key": clave },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: INSTRUCCIONES }, { inline_data: { mime_type: mime, data: imagen.toString("base64") } }] }],
+          // en 2.5 flash se apaga el "pensar": más rápido y no se come los tokens de la respuesta
+          generationConfig: { temperature: 0, maxOutputTokens: 2048, responseMimeType: "application/json", ...(/2\.5-flash/.test(modelo) ? { thinkingConfig: { thinkingBudget: 0 } } : {}) },
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (e) {
+      ultimo = (e as Error).message;
+      continue;
+    }
+    const cuerpo = await res.text();
+    if (!res.ok) {
+      ultimo = `Gemini ${res.status}: ${cuerpo.slice(0, 200)}`;
+      console.warn(`[comprobantes] falló ${modelo}: ${ultimo}`);
+      if (res.status === 401 || res.status === 403) {
+        geminiPausadoHasta = Date.now() + 10 * 60_000;
+        throw errorHttp(`Google AI rechazó la conexión (${res.status}): revisá GEMINI_API_KEY`, 501);
+      }
+      // 404 modelo dado de baja, 429/503 saturado: se prueba el siguiente
+      continue;
+    }
+    try {
+      const partes = (JSON.parse(cuerpo).candidates?.[0]?.content?.parts ?? []) as { text?: string }[];
+      const texto = partes.map((p) => p.text ?? "").join("").trim().replace(/^```(?:json)?\s*|\s*```$/g, "");
+      const leido: unknown = JSON.parse(texto);
+      const objeto = Array.isArray(leido) ? leido[0] : leido;
+      if (objeto && typeof objeto === "object") {
+        modeloGeminiQueFunciona = modelo;
+        return objeto as Record<string, unknown>;
+      }
+      ultimo = "la IA no devolvió datos";
+    } catch {
+      ultimo = "la IA no devolvió datos legibles";
+    }
+  }
+  throw errorHttp(`La IA no pudo leer la imagen: ${ultimo}`, 502);
+}
+
 /**
  * Lee la foto o captura de un comprobante y saca la referencia, el monto y la fecha de la transacción.
- * Con GROQ_API_KEY en el servidor usa un modelo de visión de Groq. Si no, la IA configurada en WhatsApp → IA
- * (el modelo tiene que aceptar imágenes). Sin ninguna de las dos responde 501 y la pantalla lee la imagen por su cuenta.
+ * Con GEMINI_API_KEY usa Google AI Studio (Gemini); si falla y hay GROQ_API_KEY, prueba con Groq. Si no hay ninguna,
+ * la IA configurada en WhatsApp → IA (el modelo tiene que aceptar imágenes). Sin nada responde 501 y la pantalla lee
+ * la imagen por su cuenta.
  */
 export async function leerComprobante(imagen: Buffer, mime: string): Promise<DatosComprobante> {
+  const claveGemini = process.env.GEMINI_API_KEY?.trim();
   const claveGroq = process.env.GROQ_API_KEY?.trim();
+  if (claveGemini) {
+    try {
+      return ordenar(await leerConGemini(claveGemini, imagen, mime));
+    } catch (e) {
+      if (!claveGroq) throw e;
+      console.warn(`[comprobantes] Gemini no leyó, se prueba con Groq: ${(e as Error).message}`);
+    }
+  }
   if (claveGroq) return ordenar(await leerConGroq(claveGroq, imagen, mime));
 
   const config = await leerConfig();

@@ -12,6 +12,8 @@ import { generarUrlTemporal, subirArchivo } from "./almacenamiento.service";
 import { nombrePropio } from "../utils/nombres";
 
 interface RegistrarMovimientoCCInput {
+  // Lo cargó una persona (no un pago automático): en Confirmaciones no puede repetir una referencia ya registrada
+  revisarReferencia?: boolean;
   // La cuenta exacta: el mismo cliente puede tener cuenta en varios módulos con el mismo medio y moneda. Si no se
   // manda, se busca por tercero + medio + moneda (y el módulo, si viene).
   cuentaId?: number;
@@ -86,6 +88,59 @@ function aDecimal(valor: string, campo: string) {
   }
 }
 
+/** Los números de referencia de la descripción "Operación · referencia y quién (cantidad a tasa)": 6 o más caracteres con un dígito. */
+export function codigosDeLaDescripcion(descripcion: string): string[] {
+  const i = descripcion.indexOf(" · ");
+  if (i < 0) return [];
+  const parte = descripcion.slice(i + 3).replace(/ \([0-9.,]+ [A-Z]{3,5} a [0-9.,]+\)$/, "");
+  const codigos = parte
+    .split(/[\s/,;]+/)
+    .map((p) => p.replace(/[^A-Za-z0-9]/g, "").toLowerCase())
+    .filter((c) => c.length >= 6 && /[0-9]/.test(c));
+  return [...new Set(codigos)];
+}
+
+/**
+ * Confirmaciones: la misma referencia no puede entrar dos veces por el mismo medio (dos personas cargando el mismo
+ * comprobante a la vez pasaban las dos: la pantalla revisa antes de guardar, pero no ve lo que otra está guardando).
+ * Se bloquea con un candado por referencia, así la segunda espera a la primera y la ve.
+ * Bancolombia numera los comprobantes por cuenta: ahí el mismo número puede ser otra transferencia y no se bloquea.
+ * Excepción: un pago repartido en varias monedas es la misma referencia en las cuentas de otra moneda del cliente,
+ * cargada por la misma persona en el momento: eso sí entra.
+ */
+async function revisarReferenciaRepetida(client: PoolClient, d: { descripcion: string; canalId: number; cuentaId: number; usuarioId: number }) {
+  const codigos = codigosDeLaDescripcion(d.descripcion);
+  if (!codigos.length) return;
+  const canal = await client.query(`SELECT nombre FROM canales_cuenta_corriente WHERE id = $1`, [d.canalId]);
+  if (canal.rows[0]?.nombre === "BANCOLOMBIA") return;
+  for (const c of [...codigos].sort()) await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`ref-conf:${d.canalId}:${c.replace(/^0+/, "")}`]);
+  const r = await client.query(
+    `SELECT mc.fecha, t.nombre AS cliente, u.nombre AS usuario, w.clave
+       FROM movimientos_cuenta_corriente mc
+       JOIN cuentas_corrientes cc ON cc.id = mc.cuenta_corriente_id
+       JOIN terceros t ON t.id = cc.tercero_id
+       LEFT JOIN usuarios u ON u.id = mc.usuario_id,
+            LATERAL (SELECT lower(regexp_replace(p, '[^A-Za-z0-9]', '', 'g')) AS clave
+                       FROM regexp_split_to_table(regexp_replace(split_part(mc.descripcion, ' · ', 2), ' \\([0-9.,]+ [A-Z]{3,5} a [0-9.,]+\\)$', ''), '[[:space:]/,;]+') AS p) w
+      WHERE cc.modulo = 'CAJA' AND NOT mc.anulado AND mc.reverso_de_id IS NULL AND mc.pago_parcial_de_id IS NULL
+        AND position(' · ' in mc.descripcion) > 0
+        AND COALESCE(mc.canal_id, cc.canal_id) = $2
+        AND NOT EXISTS (SELECT 1 FROM movimientos_cuenta_corriente p WHERE p.pagado_movimiento_id = mc.id)
+        AND ltrim(w.clave, '0') = ANY($1::text[])
+        -- pago repartido: la misma persona, en el momento, en otra cuenta (otra moneda) del cliente
+        AND NOT (mc.usuario_id = $3 AND mc.cuenta_corriente_id <> $4 AND mc.fecha > now() - interval '30 minutes')
+      ORDER BY mc.fecha DESC LIMIT 1`,
+    [codigos.map((c) => c.replace(/^0+/, "")), d.canalId, d.usuarioId, d.cuentaId]
+  );
+  const ya = r.rows[0];
+  if (!ya) return;
+  const cuando = new Date(ya.fecha).toLocaleString("es-CO", { timeZone: "America/Bogota", day: "2-digit", month: "2-digit", hour: "numeric", minute: "2-digit" });
+  throw errorHttp(
+    `La referencia ${ya.clave} ya está registrada por este medio: ${ya.cliente}, ${cuando}${ya.usuario ? `, la cargó ${ya.usuario}` : ""}. No se guardó para no duplicarla.`,
+    409
+  );
+}
+
 /**
  * Registra un movimiento de cuenta corriente y, si corresponde, el
  * movimiento de caja asociado -- de forma ATÓMICA. Si algo falla en
@@ -141,6 +196,14 @@ export async function registrarMovimientoCuentaCorriente(input: RegistrarMovimie
     }
     if (cuenta.estado !== "DISPONIBLE") {
       throw errorHttp(`La cuenta está ${String(cuenta.estado).toLowerCase()}: no admite movimientos`, 409);
+    }
+    if (input.revisarReferencia && cuenta.modulo === "CAJA" && !input.reversoDeId) {
+      await revisarReferenciaRepetida(client, {
+        descripcion: input.descripcion ?? "",
+        canalId: input.canalMovimientoId ?? cuenta.canal_id,
+        cuentaId: cuenta.id,
+        usuarioId: input.usuarioId,
+      });
     }
 
     const saldoAnterior = new Decimal(cuenta.saldo_actual);

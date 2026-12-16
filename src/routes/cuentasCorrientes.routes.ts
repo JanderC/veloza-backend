@@ -743,7 +743,7 @@ cuentasCorrientesRouter.post(
   async (req, res, next) => {
     try {
       const { pagoAparte, ...data } = movimientoSchema.parse(req.body);
-      const resultado = await registrarMovimientoCuentaCorriente({ ...data, usuarioId: req.user!.id });
+      const resultado = await registrarMovimientoCuentaCorriente({ ...data, usuarioId: req.user!.id, revisarReferencia: true });
       // Confirmaciones en bolívares: se le transfiere, no se retira en taquilla. Queda pagada y sin deuda.
       if (!pagoAparte) await pagarBolivaresPorTransferencia(resultado.movimiento.id, req.user!.id);
       res.status(201).json(resultado);

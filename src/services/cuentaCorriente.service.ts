@@ -14,6 +14,10 @@ import { nombrePropio } from "../utils/nombres";
 interface RegistrarMovimientoCCInput {
   // Lo cargó una persona (no un pago automático): en Confirmaciones no puede repetir una referencia ya registrada
   revisarReferencia?: boolean;
+  // SHA-256 de las fotos del comprobante: la misma foto no entra dos veces
+  huellasComprobante?: string[];
+  // la persona ya vio el aviso de "parece repetida" y dijo que es otra transferencia
+  confirmarDoble?: boolean;
   // La cuenta exacta: el mismo cliente puede tener cuenta en varios módulos con el mismo medio y moneda. Si no se
   // manda, se busca por tercero + medio + moneda (y el módulo, si viene).
   cuentaId?: number;
@@ -107,13 +111,17 @@ export function codigosDeLaDescripcion(descripcion: string): string[] {
  * Bancolombia numera los comprobantes por cuenta: ahí el mismo número puede ser otra transferencia y no se bloquea.
  * Excepción: un pago repartido en varias monedas es la misma referencia en las cuentas de otra moneda del cliente,
  * cargada por la misma persona en el momento: eso sí entra.
+ * También cuenta como la misma una que empieza igual que otra ya registrada (desde 10 caracteres): "05913223860400",
+ * con "00" de más al final, es la referencia 059132238604.
  */
 async function revisarReferenciaRepetida(client: PoolClient, d: { descripcion: string; canalId: number; cuentaId: number; usuarioId: number }) {
   const codigos = codigosDeLaDescripcion(d.descripcion);
   if (!codigos.length) return;
   const canal = await client.query(`SELECT nombre FROM canales_cuenta_corriente WHERE id = $1`, [d.canalId]);
   if (canal.rows[0]?.nombre === "BANCOLOMBIA") return;
-  for (const c of [...codigos].sort()) await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`ref-conf:${d.canalId}:${c.replace(/^0+/, "")}`]);
+  const normal = codigos.map((c) => c.replace(/^0+/, "")).filter(Boolean);
+  // el candado va por los primeros 10 caracteres: una referencia y la misma con algo de más esperan al mismo
+  for (const c of [...new Set(normal.map((c) => c.slice(0, 10)))].sort()) await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`ref-conf:${d.canalId}:${c}`]);
   const r = await client.query(
     `SELECT mc.fecha, t.nombre AS cliente, u.nombre AS usuario, w.clave
        FROM movimientos_cuenta_corriente mc
@@ -126,18 +134,92 @@ async function revisarReferenciaRepetida(client: PoolClient, d: { descripcion: s
         AND position(' · ' in mc.descripcion) > 0
         AND COALESCE(mc.canal_id, cc.canal_id) = $2
         AND NOT EXISTS (SELECT 1 FROM movimientos_cuenta_corriente p WHERE p.pagado_movimiento_id = mc.id)
-        AND ltrim(w.clave, '0') = ANY($1::text[])
+        AND (ltrim(w.clave, '0') = ANY($1::text[])
+             OR (length(ltrim(w.clave, '0')) >= 10
+                 AND EXISTS (SELECT 1 FROM unnest($1::text[]) c WHERE length(c) >= 10 AND (ltrim(w.clave, '0') LIKE c || '%' OR c LIKE ltrim(w.clave, '0') || '%'))))
         -- pago repartido: la misma persona, en el momento, en otra cuenta (otra moneda) del cliente
         AND NOT (mc.usuario_id = $3 AND mc.cuenta_corriente_id <> $4 AND mc.fecha > now() - interval '30 minutes')
       ORDER BY mc.fecha DESC LIMIT 1`,
-    [codigos.map((c) => c.replace(/^0+/, "")), d.canalId, d.usuarioId, d.cuentaId]
+    [normal, d.canalId, d.usuarioId, d.cuentaId]
   );
   const ya = r.rows[0];
   if (!ya) return;
-  const cuando = new Date(ya.fecha).toLocaleString("es-CO", { timeZone: "America/Bogota", day: "2-digit", month: "2-digit", hour: "numeric", minute: "2-digit" });
   throw errorHttp(
-    `La referencia ${ya.clave} ya está registrada por este medio: ${ya.cliente}, ${cuando}${ya.usuario ? `, la cargó ${ya.usuario}` : ""}. No se guardó para no duplicarla.`,
+    `La referencia ${ya.clave} ya está registrada por este medio: ${ya.cliente}, ${cuandoFue(ya.fecha)}${ya.usuario ? `, la cargó ${ya.usuario}` : ""}. No se guardó para no duplicarla.`,
     409
+  );
+}
+
+const cuandoFue = (f: Date | string) =>
+  new Date(f).toLocaleString("es-CO", { timeZone: "America/Bogota", day: "2-digit", month: "2-digit", hour: "numeric", minute: "2-digit" });
+
+// Las tablas de la migración 061: mientras no estén, la foto no se revisa (lo demás sí)
+let proteccionOk = false;
+async function proteccionLista() {
+  if (!proteccionOk) proteccionOk = (await pool.query(`SELECT to_regclass('public.huellas_comprobantes') IS NOT NULL AS hay`)).rows[0].hay as boolean;
+  return proteccionOk;
+}
+
+/** La misma foto del comprobante (misma huella) no puede quedar en dos confirmaciones vigentes, sea cual sea el medio. */
+async function revisarFotoRepetida(client: PoolClient, huellas: string[]) {
+  if (!huellas.length || !(await proteccionLista())) return;
+  for (const h of [...huellas].sort()) await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`foto-conf:${h}`]);
+  const r = await client.query(
+    `SELECT mc.created_at, t.nombre AS cliente, u.nombre AS usuario, cn.nombre AS medio
+       FROM huellas_comprobantes h
+       JOIN movimientos_cuenta_corriente mc ON mc.id = h.movimiento_id
+       JOIN cuentas_corrientes cc ON cc.id = mc.cuenta_corriente_id
+       JOIN terceros t ON t.id = cc.tercero_id
+       LEFT JOIN canales_cuenta_corriente cn ON cn.id = COALESCE(mc.canal_id, cc.canal_id)
+       LEFT JOIN usuarios u ON u.id = mc.usuario_id
+      WHERE h.huella = ANY($1::text[]) AND NOT mc.anulado
+      ORDER BY mc.created_at DESC LIMIT 1`,
+    [huellas]
+  );
+  const ya = r.rows[0];
+  if (!ya) return;
+  throw errorHttp(
+    `Esta misma foto del comprobante ya está en otra confirmación: ${ya.cliente}${ya.medio ? ` por ${ya.medio}` : ""}, ${cuandoFue(ya.created_at)}${ya.usuario ? `, la cargó ${ya.usuario}` : ""}. No se guardó para no duplicarla.`,
+    409
+  );
+}
+
+/**
+ * El mismo cliente, por el mismo medio y en la misma moneda, con el mismo monto cargado en las últimas 12 horas:
+ * puede ser otra transferencia de verdad, pero casi siempre es la misma cargada dos veces (Bancolombia no tiene
+ * referencia que la delate). No se guarda hasta que la persona diga que es otra; eso queda anotado.
+ * Devuelve el movimiento parecido cuando la persona ya lo confirmó.
+ */
+async function revisarPosibleDoble(
+  client: PoolClient,
+  d: { terceroId: number; monedaId: number; canalId: number; monto: Decimal; confirmado: boolean }
+): Promise<number | null> {
+  if (d.monto.isZero()) return null;
+  await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`doble-conf:${d.terceroId}:${d.monedaId}:${d.monto.abs().toFixed(2)}`]);
+  const r = await client.query(
+    `SELECT mc.id, mc.created_at, mc.descripcion, mc.pagado_en IS NOT NULL AS pagada, u.nombre AS usuario, t.nombre AS cliente, cn.nombre AS medio
+       FROM movimientos_cuenta_corriente mc
+       JOIN cuentas_corrientes cc ON cc.id = mc.cuenta_corriente_id
+       JOIN terceros t ON t.id = cc.tercero_id
+       LEFT JOIN canales_cuenta_corriente cn ON cn.id = COALESCE(mc.canal_id, cc.canal_id)
+       LEFT JOIN usuarios u ON u.id = mc.usuario_id
+      WHERE cc.tercero_id = $1 AND cc.modulo = 'CAJA' AND cc.moneda_id = $2 AND COALESCE(mc.canal_id, cc.canal_id) = $3
+        AND mc.monto = $4::numeric AND NOT mc.anulado AND mc.reverso_de_id IS NULL AND mc.pago_parcial_de_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM movimientos_cuenta_corriente p WHERE p.pagado_movimiento_id = mc.id)
+        AND mc.fecha > now() - interval '3 days' AND mc.created_at > now() - interval '12 hours'
+      ORDER BY mc.created_at DESC LIMIT 1`,
+    [d.terceroId, d.monedaId, d.canalId, d.monto.toFixed(4)]
+  );
+  const ya = r.rows[0];
+  if (!ya) return null;
+  if (d.confirmado) return ya.id;
+  const monto = d.monto.abs().toNumber().toLocaleString("es-CO", { maximumFractionDigits: 2 });
+  throw Object.assign(
+    new Error(
+      `¿Confirmación repetida? ${ya.cliente} ya tiene ${monto} por ${ya.medio ?? "este medio"} cargada ${cuandoFue(ya.created_at)}` +
+        `${ya.usuario ? ` por ${ya.usuario}` : ""} (${String(ya.descripcion ?? "").slice(0, 80)})${ya.pagada ? ", y ya está PAGADA" : ""}.`
+    ),
+    { status: 409, codigo: "POSIBLE_DOBLE" }
   );
 }
 
@@ -197,12 +279,20 @@ export async function registrarMovimientoCuentaCorriente(input: RegistrarMovimie
     if (cuenta.estado !== "DISPONIBLE") {
       throw errorHttp(`La cuenta está ${String(cuenta.estado).toLowerCase()}: no admite movimientos`, 409);
     }
-    if (input.revisarReferencia && cuenta.modulo === "CAJA" && !input.reversoDeId) {
-      await revisarReferenciaRepetida(client, {
-        descripcion: input.descripcion ?? "",
-        canalId: input.canalMovimientoId ?? cuenta.canal_id,
-        cuentaId: cuenta.id,
-        usuarioId: input.usuarioId,
+    // Confirmaciones cargadas por una persona: ni la misma referencia, ni la misma foto, ni (sin que lo confirme) el
+    // mismo monto del mismo cliente por el mismo medio en el día
+    const revisarDobles = !!input.revisarReferencia && cuenta.modulo === "CAJA" && !input.reversoDeId;
+    let parecidoConfirmado: number | null = null;
+    if (revisarDobles) {
+      const canalMov = input.canalMovimientoId ?? cuenta.canal_id;
+      await revisarReferenciaRepetida(client, { descripcion: input.descripcion ?? "", canalId: canalMov, cuentaId: cuenta.id, usuarioId: input.usuarioId });
+      await revisarFotoRepetida(client, input.huellasComprobante ?? []);
+      parecidoConfirmado = await revisarPosibleDoble(client, {
+        terceroId: cuenta.tercero_id,
+        monedaId: cuenta.moneda_id,
+        canalId: canalMov,
+        monto,
+        confirmado: !!input.confirmarDoble,
       });
     }
 
@@ -232,6 +322,15 @@ export async function registrarMovimientoCuentaCorriente(input: RegistrarMovimie
         input.canalMovimientoId ?? null,
       ]
     );
+
+    if (revisarDobles) {
+      const movId = movResult.rows[0].id;
+      const huellas = input.huellasComprobante ?? [];
+      if (huellas.length && (await proteccionLista()))
+        await client.query(`INSERT INTO huellas_comprobantes (huella, movimiento_id) SELECT unnest($1::text[]), $2 ON CONFLICT DO NOTHING`, [huellas, movId]);
+      if (parecidoConfirmado && (await proteccionLista()))
+        await client.query(`INSERT INTO dobles_confirmados (movimiento_id, parecido_id, usuario_id) VALUES ($1, $2, $3)`, [movId, parecidoConfirmado, input.usuarioId]);
+    }
 
     // La fórmula del cliente se guarda con su primer movimiento: por tasa o con comisión descontada
     if (cuenta.formula == null && tasa && !input.reversoDeId) {

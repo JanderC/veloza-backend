@@ -666,6 +666,10 @@ const movimientoSchema = z.object({
   // qué fue, en el movimiento de la caja (ej. la cuenta de la empresa que se alimentó con el capture)
   observacionCaja: z.string().max(200).optional(),
   referenciaCaja: z.string().max(60).optional(),
+  // huella (SHA-256) de cada foto del comprobante: la misma foto no entra dos veces
+  huellasComprobante: z.array(z.string().regex(/^[a-f0-9]{64}$/)).max(20).optional(),
+  // ya vio el aviso de "parece repetida" y dijo que es otra transferencia
+  confirmarDoble: z.boolean().optional(),
 });
 
 // Corregir un movimiento mal cargado: solo administradores

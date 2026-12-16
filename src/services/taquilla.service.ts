@@ -706,6 +706,8 @@ interface OperacionInput {
   clienteTelefono?: string;
   clienteCedula?: string;
   confirmada?: boolean; // un ingreso ya confirmado suma a la caja de una vez
+  // ya vio el aviso de "parece repetido" y dijo que es otro
+  confirmarDoble?: boolean;
   usuarioId: number;
 }
 
@@ -766,6 +768,32 @@ export async function crearOperacionTaquilla(input: OperacionInput) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    // El mismo movimiento dos veces: la pantalla no recibió la respuesta (conexión lenta) y se volvió a registrar.
+    // Igual tipo, monto, moneda, medio y descripción en la misma taquilla en los últimos 10 minutos: no se guarda
+    // hasta que la persona diga que es otro. El candado hace que dos clics a la vez se vean.
+    await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`taq-doble:${caja.id}`]);
+    if (!input.confirmarDoble) {
+      const ya = (
+        await client.query(
+          `SELECT o.created_at, u.nombre AS usuario FROM operaciones_taquilla o LEFT JOIN usuarios u ON u.id = o.usuario_id
+            WHERE o.caja_id = $1 AND o.tipo = $2 AND o.cantidad = $3::numeric AND o.moneda_operacion = $4 AND o.medio = $5
+              AND COALESCE(o.descripcion, '') = $6 AND o.estado <> 'ANULADA' AND o.created_at > now() - interval '10 minutes'
+            ORDER BY o.created_at DESC LIMIT 1`,
+          [caja.id, input.tipo, cantidad.toFixed(4), codigoOperacion, medio, input.descripcion?.trim() || ""]
+        )
+      ).rows[0];
+      if (ya) {
+        const hora = new Date(ya.created_at).toLocaleTimeString("es-CO", { timeZone: "America/Bogota", hour: "numeric", minute: "2-digit" });
+        const desc = input.descripcion?.trim() ? ` ("${input.descripcion.trim().slice(0, 60)}")` : "";
+        throw Object.assign(
+          new Error(
+            `¿Repetido? Ya hay un ${input.tipo === "EGRESO" ? "egreso" : "ingreso"} igual de ${cantidad.toNumber().toLocaleString("es-CO")} ${codigoOperacion}` +
+              `${desc} registrado a las ${hora}${ya.usuario ? ` por ${ya.usuario}` : ""}. Miralo en la lista de movimientos.`
+          ),
+          { status: 409, codigo: "POSIBLE_DOBLE" }
+        );
+      }
+    }
     if (aplica && tocaCaja) {
       // primero lo que entra, después lo que sale
       for (const e of [...efectos].sort((a, b) => b.delta.cmp(a.delta))) await aplicarACaja(client, caja.id, e.moneda.id, e.delta, input.usuarioId);

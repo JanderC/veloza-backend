@@ -198,6 +198,8 @@ const operacionSchema = z.object({
   clienteTelefono: z.string().max(40).optional(),
   clienteCedula: z.string().max(40).optional(),
   confirmada: z.boolean().optional(),
+  // ya vio el aviso de "parece repetido" y dijo que es otro
+  confirmarDoble: z.boolean().optional(),
 });
 
 taquillaRouter.post("/operaciones", requireAuth, ROLES, async (req, res, next) => {

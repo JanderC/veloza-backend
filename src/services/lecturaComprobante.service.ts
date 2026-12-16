@@ -183,7 +183,8 @@ async function leerConGroq(clave: string, imagen: Buffer, mime: string): Promise
       console.warn(`[comprobantes] falló ${modelo}: ${ultimo}`);
       if (res.status === 401 || res.status === 403) {
         // no es cosa del modelo: la clave no sirve o Groq no acepta conexiones desde esta red
-        groqPausadoHasta = Date.now() + 10 * 60_000;
+        // clave inválida: no se vuelve a probar en una hora (hay que poner una nueva en Railway, y eso reinicia)
+        groqPausadoHasta = Date.now() + (res.status === 401 ? 60 : 10) * 60_000;
         throw errorHttp(`La IA rechazó la conexión (${res.status}): revisá GROQ_API_KEY y desde dónde se conecta el servidor`, 501);
       }
       continue;
@@ -214,10 +215,23 @@ const MODELOS_GEMINI = [process.env.COMPROBANTES_GEMINI_MODELO, "gemini-3.1-flas
 const ESCALON_MS = 3_500;
 // la pantalla espera 14 s a la IA: el servidor contesta antes (con lo leído o con el error)
 const TOPE_GEMINI_MS = 13_000;
-let geminiPausadoHasta = 0;
-let modeloGeminiQueFunciona: string | null = null;
-// modelo → hasta cuándo no se le pide (cupo agotado, saturado, dado de baja)
+// Google da 500 lecturas gratis por día a cada modelo, por proyecto: cada clave de otro proyecto suma otras tantas.
+// GEMINI_API_KEY puede llevar varias separadas por coma, y también GEMINI_API_KEY_2 … GEMINI_API_KEY_5.
+function clavesGemini(): string[] {
+  const todas = [process.env.GEMINI_API_KEY, ...[2, 3, 4, 5].map((n) => process.env[`GEMINI_API_KEY_${n}`])]
+    .flatMap((v) => (v ?? "").split(/[,\s]+/))
+    .map((v) => v.trim())
+    .filter(Boolean);
+  return [...new Set(todas)];
+}
+// clave que Google rechazó (401/403) → hasta cuándo no se usa
+const clavePausadaHasta = new Map<string, number>();
+// el par clave + modelo que contestó la última vez: va primero
+let parQueFunciona: string | null = null;
+// clave + modelo → hasta cuándo no se le pide (cupo del día agotado, saturado, dado de baja)
 const modeloPausadoHasta = new Map<string, number>();
+const par = (clave: string, modelo: string) => `${clave.slice(-6)}|${modelo}`;
+const nombreClave = (clave: string, claves: string[]) => (claves.length > 1 ? ` (clave ${claves.indexOf(clave) + 1})` : "");
 // modelos que no aceptan la configuración de "pensar": se les pide sin ella
 const sinConfigPensar = new Set<string>();
 
@@ -273,12 +287,20 @@ async function pedirAGemini(clave: string, modelo: string, imagen: { mime_type: 
       return pedirAGemini(clave, modelo, imagen, senal);
     }
     const mensaje = `Gemini ${modelo} ${res.status}: ${cuerpo.replace(/\s+/g, " ").slice(0, 160)}`;
-    console.warn(`[comprobantes] falló ${mensaje}`);
-    if (res.status === 401 || res.status === 403) throw new FalloGemini(`Google AI rechazó la conexión (${res.status}): revisá GEMINI_API_KEY`, true);
-    // dado de baja: no se vuelve a pedir en el día; sin cupo: 15 min; saturado: 1 min
-    const pausa = res.status === 404 ? 24 * 60 * 60_000 : res.status === 429 ? 15 * 60_000 : res.status >= 500 ? 60_000 : 0;
-    if (pausa) modeloPausadoHasta.set(modelo, Date.now() + pausa);
-    throw new FalloGemini(mensaje);
+    if (res.status === 401 || res.status === 403) {
+      console.warn(`[comprobantes] falló ${mensaje}`);
+      throw new FalloGemini(`Google AI rechazó la clave (${res.status}): revisá GEMINI_API_KEY`, true);
+    }
+    // sin cupo: Google dice cuándo se renueva (el del día, a la medianoche de California); se respeta
+    let pausa = res.status === 404 ? 24 * 60 * 60_000 : res.status >= 500 ? 60_000 : 0;
+    if (res.status === 429) {
+      const espera = /"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/.exec(cuerpo);
+      const delDia = /PerDay/i.test(cuerpo);
+      pausa = espera ? Math.max(30_000, Number(espera[1]) * 1000) : delDia ? 60 * 60_000 : 2 * 60_000;
+      console.warn(`[comprobantes] Gemini ${modelo} sin cupo${delDia ? " del día" : ""}: en pausa ${Math.round(pausa / 60_000)} min`);
+    } else console.warn(`[comprobantes] falló ${mensaje}`);
+    if (pausa) modeloPausadoHasta.set(par(clave, modelo), Date.now() + pausa);
+    throw new FalloGemini(res.status === 429 ? `Gemini ${modelo} sin cupo` : mensaje);
   }
   try {
     const partes = (JSON.parse(cuerpo).candidates?.[0]?.content?.parts ?? []) as { text?: string; thought?: boolean }[];
@@ -297,13 +319,30 @@ async function pedirAGemini(clave: string, modelo: string, imagen: { mime_type: 
   throw new FalloGemini(`Gemini ${modelo}: no devolvió datos legibles`);
 }
 
-async function leerConGemini(clave: string, imagen: Buffer, mime: string): Promise<Record<string, unknown>> {
-  if (Date.now() < geminiPausadoHasta) throw errorHttp("La lectura con IA no está disponible en este momento", 501);
-  const libre = (m: string) => (modeloPausadoHasta.get(m) ?? 0) <= Date.now();
-  // el que contestó la última vez va primero; los que están en pausa no
-  let cola = [...new Set([modeloGeminiQueFunciona, ...MODELOS_GEMINI].filter((m): m is string => !!m))].filter(libre);
-  if (cola.length < 2) cola = [...new Set([...cola, ...(await modelosDeGemini(clave)).filter(libre)])].slice(0, 4);
-  if (!cola.length) throw errorHttp("La IA no pudo leer la imagen: los modelos de Google están sin cupo o saturados", 502);
+/** Los descubiertos de cada clave (los modelos flash que ofrece su cuenta), una vez por hora. */
+const descubiertosDe = new Map<string, { hasta: number; modelos: string[] }>();
+async function modelosExtra(clave: string) {
+  const ya = descubiertosDe.get(clave);
+  if (ya && ya.hasta > Date.now()) return ya.modelos;
+  const modelos = await modelosDeGemini(clave);
+  descubiertosDe.set(clave, { hasta: Date.now() + 60 * 60_000, modelos });
+  return modelos;
+}
+
+async function leerConGemini(claves: string[], imagen: Buffer, mime: string): Promise<Record<string, unknown>> {
+  const vigentes = claves.filter((c) => (clavePausadaHasta.get(c) ?? 0) <= Date.now());
+  if (!vigentes.length) throw errorHttp("La lectura con IA no está disponible en este momento: Google rechazó la clave", 501);
+  const libre = (p: { clave: string; modelo: string }) => (modeloPausadoHasta.get(par(p.clave, p.modelo)) ?? 0) <= Date.now();
+  // cada clave con sus modelos, en orden; el par que contestó la última vez va primero; los que están en pausa no
+  let cola: { clave: string; modelo: string }[] = [];
+  for (const clave of vigentes) {
+    let suyos = MODELOS_GEMINI.map((modelo) => ({ clave, modelo })).filter(libre);
+    // los de siempre están sin cupo: se suman los otros flash que tenga esa cuenta
+    if (suyos.length < 2) suyos = [...suyos, ...(await modelosExtra(clave)).filter((m) => !MODELOS_GEMINI.includes(m)).map((modelo) => ({ clave, modelo })).filter(libre)];
+    cola.push(...suyos);
+  }
+  cola = [...cola.filter((p) => par(p.clave, p.modelo) === parQueFunciona), ...cola.filter((p) => par(p.clave, p.modelo) !== parQueFunciona)].slice(0, 8);
+  if (!cola.length) throw errorHttp("La IA no pudo leer la imagen: se acabaron las lecturas gratis del día de Google (se renuevan a la madrugada)", 502);
   const datos = { mime_type: mime, data: imagen.toString("base64") };
   const corte = new AbortController();
 
@@ -330,13 +369,15 @@ async function leerConGemini(clave: string, imagen: Buffer, mime: string): Promi
         if (enCurso === 0) cerrar(null);
         return;
       }
-      const modelo = cola[siguiente++]!;
+      const { clave, modelo } = cola[siguiente++]!;
+      // esa clave fue rechazada mientras tanto: se salta
+      if ((clavePausadaHasta.get(clave) ?? 0) > Date.now()) return lanzar();
       enCurso++;
       // si este se demora, el siguiente arranca a la par
       escalon = setTimeout(lanzar, ESCALON_MS);
       pedirAGemini(clave, modelo, datos, corte.signal).then(
         (leido) => {
-          modeloGeminiQueFunciona = modelo;
+          parQueFunciona = par(clave, modelo);
           cerrar(leido);
         },
         (e: unknown) => {
@@ -344,8 +385,9 @@ async function leerConGemini(clave: string, imagen: Buffer, mime: string): Promi
           if (terminado) return;
           ultimo = (e as Error).message;
           if (e instanceof FalloGemini && e.deLaClave) {
-            geminiPausadoHasta = Date.now() + 10 * 60_000;
-            return cerrar(null, errorHttp(e.message, 501));
+            // esa clave no sirve: 10 min sin usarla; si hay otra, sigue con ella
+            clavePausadaHasta.set(clave, Date.now() + 10 * 60_000);
+            ultimo = `${e.message}${nombreClave(clave, claves)}`;
           }
           lanzar(); // falló: el siguiente sin esperar
         }
@@ -362,17 +404,26 @@ async function leerConGemini(clave: string, imagen: Buffer, mime: string): Promi
  * la imagen por su cuenta.
  */
 export async function leerComprobante(imagen: Buffer, mime: string): Promise<DatosComprobante> {
-  const claveGemini = process.env.GEMINI_API_KEY?.trim();
+  const clavesDeGemini = clavesGemini();
   const claveGroq = process.env.GROQ_API_KEY?.trim();
-  if (claveGemini) {
+  let falloGemini: unknown = null;
+  if (clavesDeGemini.length) {
     try {
-      return ordenar(await leerConGemini(claveGemini, imagen, mime));
+      return ordenar(await leerConGemini(clavesDeGemini, imagen, mime));
     } catch (e) {
       if (!claveGroq) throw e;
+      falloGemini = e;
       console.warn(`[comprobantes] Gemini no leyó, se prueba con Groq: ${(e as Error).message}`);
     }
   }
-  if (claveGroq) return ordenar(await leerConGroq(claveGroq, imagen, mime));
+  if (claveGroq) {
+    try {
+      return ordenar(await leerConGroq(claveGroq, imagen, mime));
+    } catch (e) {
+      // la pantalla ve por qué no leyó Gemini (lo principal), no el respaldo
+      throw falloGemini ?? e;
+    }
+  }
 
   const config = await leerConfig();
   const clave = await claveDe(config.ia.proveedor);

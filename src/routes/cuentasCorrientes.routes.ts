@@ -1,3 +1,4 @@
+import { historialDelModulo } from "../services/historialModulo.service";
 import { Router } from "express";
 import { z } from "zod";
 import multer from "multer";
@@ -162,6 +163,29 @@ cuentasCorrientesRouter.get("/bancos-empresa/reconocer", requireAuth, async (req
   try {
     const texto = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim().slice(0, 60) : null);
     res.json({ cuenta: await reconocerCuentaBanco(texto(req.query.origen), texto(req.query.destino)) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Historial del módulo: fila por fila lo registrado en el día (o un rango), de todos los clientes, con las posibles dobles
+const historialSchema = z.object({
+  modulo: z.enum(["CORRIENTE", "POR_COBRAR", "POR_PAGAR", "CAJA"]).default("CAJA"),
+  desde: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  hasta: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  buscar: z.string().max(100).optional(),
+  medio: z.string().max(60).optional(),
+  estado: z.enum(["EN_PROCESO", "POR_PAGAR", "PAGADA", "ANULADA", "OK"]).optional(),
+  usuarioId: z.coerce.number().int().positive().optional(),
+  soloDobles: z.enum(["true", "false"]).optional(),
+  pagina: z.coerce.number().int().positive().optional(),
+  porPagina: z.coerce.number().int().positive().max(500).optional(),
+});
+cuentasCorrientesRouter.get("/historial", requireAuth, async (req, res, next) => {
+  try {
+    const q = historialSchema.parse(req.query);
+    if (q.hasta < q.desde) return res.status(400).json({ error: "La fecha final es antes que la inicial" });
+    res.json(await historialDelModulo({ ...q, soloDobles: q.soloDobles === "true" }));
   } catch (err) {
     next(err);
   }

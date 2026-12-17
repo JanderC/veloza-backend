@@ -55,6 +55,7 @@ async function monedasDeTaquilla(db: { query: PoolClient["query"] } = pool) {
 const SELECT_SOLICITUD = `
   SELECT mc.id, mc.fecha, mc.descripcion, mc.monto - mc.pagado_parcial AS monto, mc.monto AS monto_total, mc.pagado_parcial, mc.cantidad_base, mc.tasa, mc.comision_descontada, mc.comision_incluida, mc.cuenta_destino,
          mc.estado_confirmacion, (mc.comprobante_key IS NOT NULL) AS tiene_comprobante,
+         mc.confirmado_en, uc.nombre AS confirmado_por_nombre, cfc.nombre AS confirmado_caja_nombre,
          mc.pagado_en, mc.pagado_medio, mc.pagado_caja_id, cp.nombre AS pagado_caja_nombre, up.nombre AS pagado_por_nombre, ur.nombre AS registrado_por_nombre,
          cc.id AS cuenta_id, cc.referencia AS cliente_referencia, m.codigo AS moneda_codigo, m.decimales AS moneda_decimales,
          ch.nombre AS canal_nombre,
@@ -69,6 +70,8 @@ const SELECT_SOLICITUD = `
   JOIN usuarios ur ON ur.id = mc.usuario_id
   LEFT JOIN usuarios up ON up.id = mc.pagado_por
   LEFT JOIN cajas cp ON cp.id = mc.pagado_caja_id
+  LEFT JOIN usuarios uc ON uc.id = mc.confirmado_por
+  LEFT JOIN cajas cfc ON cfc.id = mc.confirmado_caja_id
   WHERE cc.modulo = 'CAJA' AND NOT mc.anulado AND mc.monto > 0 AND mc.reverso_de_id IS NULL`;
 
 /**
@@ -131,6 +134,11 @@ export async function obtenerTaquilla() {
         [caja.id]
       );
 
+  // Las transferencias confirmadas hoy (en cualquier taquilla o en Confirmaciones): para "Confirmar pagos"
+  const confirmadasHoy = await pool.query(
+    `${SELECT_SOLICITUD} AND mc.confirmado_en IS NOT NULL AND (mc.confirmado_en AT TIME ZONE '${ZONA}')::date = (now() AT TIME ZONE '${ZONA}')::date ORDER BY mc.confirmado_en DESC LIMIT 300`
+  );
+
   // Ingresos y egresos de ventanilla: los de esta sesión (o de hoy) y todo lo que siga pendiente de confirmar
   const operaciones = await pool.query(
     `${SELECT_OPERACION}
@@ -185,6 +193,7 @@ export async function obtenerTaquilla() {
       : null,
     pendientes: pendientes.rows,
     pagadasHoy: pagadas.rows,
+    confirmadasHoy: confirmadasHoy.rows,
   };
 }
 

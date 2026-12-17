@@ -139,8 +139,14 @@ async function revisarReferenciaRepetida(client: PoolClient, d: { descripcion: s
                  AND EXISTS (SELECT 1 FROM unnest($1::text[]) c WHERE length(c) >= 10 AND (ltrim(w.clave, '0') LIKE c || '%' OR c LIKE ltrim(w.clave, '0') || '%'))))
         -- pago repartido: la misma persona, en el momento, en otra cuenta (otra moneda) del cliente
         AND NOT (mc.usuario_id = $3 AND mc.cuenta_corriente_id <> $4 AND mc.fecha > now() - interval '30 minutes')
+        -- pago repartido en la misma cuenta: "… · parte 2 de 2" lleva la referencia de la "parte 1 de 2" (misma
+        -- persona, mismo cliente, en el momento). Otra parte del mismo reparto no es un doble; la MISMA parte sí.
+        AND NOT ($5::text IS NOT NULL AND mc.usuario_id = $3 AND cc.tercero_id = (SELECT tercero_id FROM cuentas_corrientes WHERE id = $4)
+                 AND mc.created_at > now() - interval '30 minutes'
+                 AND substring(mc.descripcion from ' · parte ([0-9]+) de [0-9]+') IS NOT NULL
+                 AND substring(mc.descripcion from ' · parte ([0-9]+) de [0-9]+') <> $5)
       ORDER BY mc.fecha DESC LIMIT 1`,
-    [normal, d.canalId, d.usuarioId, d.cuentaId]
+    [normal, d.canalId, d.usuarioId, d.cuentaId, /· parte (\d+) de \d+/.exec(d.descripcion)?.[1] ?? null]
   );
   const ya = r.rows[0];
   if (!ya) return;

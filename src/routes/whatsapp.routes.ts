@@ -183,6 +183,28 @@ whatsappRouter.get("/chats", requireAuth, PANEL, async (req, res, next) => {
 
 // El chat de un teléfono en una línea: lo devuelve si existe o lo crea vacío, para escribirle desde cualquier módulo.
 // (Crear el chat no envía nada: el primer mensaje pasa por las mismas protecciones que todos.)
+// Por cuál línea se le habla a este cliente: la del último mensaje con ese número (lo que escribió él o lo que se le
+// mandó, por ejemplo el "Fondos recibidos" de Confirmaciones). Cada teléfono atiende lo suyo (Bolívares, Pesos,
+// Dólares): así el aviso de taquilla sale del mismo teléfono con que se venía hablando. Sin historial: null.
+whatsappRouter.get("/linea-del-cliente", requireAuth, PANEL, async (req, res, next) => {
+  try {
+    let digitos = String(req.query.telefono ?? "").replace(/\D/g, "").replace(/^00/, "");
+    if (digitos.length === 10 && digitos.startsWith("3")) digitos = `57${digitos}`;
+    if (digitos.length === 11 && digitos.startsWith("04")) digitos = `58${digitos.slice(1)}`;
+    if (digitos.length < 10) return res.json({ linea: null });
+    const base = jidDeTelefono(digitos);
+    const claves = ([1, 2, 3] as Linea[]).map((l) => claveDeChat(l, base));
+    const r = await pool.query(
+      `SELECT jid, max(created_at) AS ultimo FROM wa_mensajes WHERE jid = ANY($1::text[]) AND NOT interno GROUP BY jid ORDER BY ultimo DESC LIMIT 1`,
+      [claves]
+    );
+    const jid: string | undefined = r.rows[0]?.jid;
+    res.json({ linea: jid ? ([1, 2, 3] as Linea[]).find((l) => claveDeChat(l, base) === jid) ?? null : null, ultimo: r.rows[0]?.ultimo ?? null });
+  } catch (err) {
+    next(err);
+  }
+});
+
 whatsappRouter.post("/chats/abrir", requireAuth, PANEL, async (req, res, next) => {
   try {
     const d = z.object({ telefono: z.string().min(8), linea: z.number().int().optional(), nombre: z.string().max(80).optional() }).parse(req.body);

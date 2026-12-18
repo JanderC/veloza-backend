@@ -15,6 +15,7 @@ import {
   obtenerCuadre,
   obtenerDatosDelSistema,
   renombrarCuentaBanco,
+  eliminarCuentaBanco,
   transferirEntreBancos,
   agregarDatoBanco,
   listarDatosBanco,
@@ -103,6 +104,17 @@ capitalRouter.put("/bancos/:id", requireAuth, SOLO_ADMIN, async (req, res, next)
     if (!id) return res.status(400).json({ error: "id inválido" });
     const { nombre } = z.object({ nombre: z.string().trim().min(2).max(80) }).parse(req.body);
     res.json(await renombrarCuentaBanco(id, nombre));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Quitar una cuenta de banco (queda inactiva, con su historial)
+capitalRouter.delete("/bancos/:id", requireAuth, SOLO_ADMIN, async (req, res, next) => {
+  try {
+    const id = idDe(req.params.id);
+    if (!id) return res.status(400).json({ error: "id inválido" });
+    res.json(await eliminarCuentaBanco(id));
   } catch (err) {
     next(err);
   }

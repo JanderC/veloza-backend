@@ -134,6 +134,17 @@ export async function cargarSaldoBanco(cajaId: number, monedaCodigo: string, sal
   }
 }
 
+/** Quitar una cuenta de banco de Capital (no se borra: queda inactiva con su historial). Solo si está en cero. */
+export async function eliminarCuentaBanco(cajaId: number) {
+  const caja = (await pool.query(`SELECT id, nombre FROM cajas WHERE id = $1 AND tipo = 'BANCO' AND activo`, [cajaId])).rows[0];
+  if (!caja) throw Object.assign(new Error("Esa cuenta de banco no existe"), { status: 404 });
+  const conSaldo = (await pool.query(`SELECT m.codigo, s.monto FROM saldos_caja s JOIN monedas m ON m.id = s.moneda_id WHERE s.caja_id = $1 AND s.monto <> 0`, [cajaId])).rows;
+  if (conSaldo.length)
+    throw Object.assign(new Error(`"${caja.nombre}" tiene saldo (${conSaldo.map((x) => `${Number(x.monto).toLocaleString("es-CO")} ${x.codigo}`).join(", ")}). Cargale saldo real 0 y después eliminala.`), { status: 409 });
+  await pool.query(`UPDATE cajas SET activo = false WHERE id = $1`, [cajaId]);
+  return { id: caja.id, nombre: caja.nombre };
+}
+
 /** Cambiarle el nombre a una cuenta de banco de la empresa. */
 export async function renombrarCuentaBanco(cajaId: number, nombre: string) {
   const ya = await pool.query(`SELECT id FROM cajas WHERE lower(nombre) = lower($1) AND id <> $2`, [nombre.trim(), cajaId]);

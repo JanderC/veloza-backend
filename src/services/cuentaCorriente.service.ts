@@ -957,12 +957,14 @@ export async function listarCuentasCorrientes(filtros: {
   // true: busca solo en los datos del cliente (nombre, teléfono, cédula), no en las referencias de sus movimientos.
   // Trae también sus cuentas eliminadas: el cliente sigue existiendo y se le vuelven a abrir.
   soloCliente?: boolean;
+  // true: busca solo en las transferencias de los movimientos (referencia, MTCN, quién envió), no en el cliente
+  soloTransferencia?: boolean;
   tipoTercero?: string;
   // corrientes: las que se llevan en Cuentas Corrientes. cobrar: las pasadas a Cuentas por Cobrar + toda cuenta con saldo (me deben o yo debo)
   vista?: "corrientes" | "cobrar" | "pagar" | "cajas";
 }) {
   // En Cuentas Corrientes el buscador de la lista es solo por el cliente; en los movimientos se busca dentro de su hoja
-  const soloDatosCliente = filtros.soloCliente || filtros.vista === "corrientes";
+  const soloDatosCliente = !filtros.soloTransferencia && (filtros.soloCliente || filtros.vista === "corrientes");
   const cond: string[] = [filtros.soloCliente ? "t.activo" : "cc.activo"]; // las eliminadas no se listan
   if (filtros.vista === "corrientes") cond.push(`cc.modulo = 'CORRIENTE'`);
   if (filtros.vista === "cajas") cond.push(`cc.modulo = 'CAJA'`);
@@ -1009,7 +1011,10 @@ export async function listarCuentasCorrientes(filtros: {
     // el nombre sin importar tildes: "Hernandez" encuentra a "Hernández"
     const porTexto = `(t.nombre ILIKE $${valores.length} OR ${normalizarSql("t.nombre")} LIKE ${normalizarSql(`$${valores.length}`)} OR t.identificacion ILIKE $${valores.length}${porReferencia})`;
     const digitos = texto.replace(/\D/g, "");
-    if (digitos.length >= 3) {
+    if (filtros.soloTransferencia) {
+      // " OR cc.referencia ..." sin el OR inicial: solo lo que está en los movimientos
+      cond.push(porReferencia ? `(${porReferencia.replace(/^ OR /, "")})` : "false");
+    } else if (digitos.length >= 3) {
       valores.push(`%${digitos}%`);
       // el número escrito a la colombiana o venezolana (0424…) contra el guardado con país (+58 424…)
       valores.push(`%${digitos.length > 10 ? digitos.slice(-10) : digitos.replace(/^0+/, "") || digitos}%`);

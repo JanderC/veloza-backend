@@ -126,6 +126,7 @@ cuentasCorrientesRouter.get("/", requireAuth, async (req, res, next) => {
         canalId: entero(req.query.canalId),
         buscar: typeof req.query.buscar === "string" ? req.query.buscar.slice(0, 80) : undefined,
         soloCliente: req.query.soloCliente === "1",
+        soloTransferencia: req.query.soloTransferencia === "1",
         tipoTercero: tipo,
         vista: req.query.vista === "corrientes" || req.query.vista === "cobrar" || req.query.vista === "pagar" || req.query.vista === "cajas" ? req.query.vista : undefined,
       })

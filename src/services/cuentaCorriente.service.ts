@@ -961,6 +961,8 @@ export async function listarCuentasCorrientes(filtros: {
   // corrientes: las que se llevan en Cuentas Corrientes. cobrar: las pasadas a Cuentas por Cobrar + toda cuenta con saldo (me deben o yo debo)
   vista?: "corrientes" | "cobrar" | "pagar" | "cajas";
 }) {
+  // En Cuentas Corrientes el buscador de la lista es solo por el cliente; en los movimientos se busca dentro de su hoja
+  const soloDatosCliente = filtros.soloCliente || filtros.vista === "corrientes";
   const cond: string[] = [filtros.soloCliente ? "t.activo" : "cc.activo"]; // las eliminadas no se listan
   if (filtros.vista === "corrientes") cond.push(`cc.modulo = 'CORRIENTE'`);
   if (filtros.vista === "cajas") cond.push(`cc.modulo = 'CAJA'`);
@@ -993,7 +995,7 @@ export async function listarCuentasCorrientes(filtros: {
     valores.push(`%${texto}%`);
     // ...o por referencia: la del cliente, o la anotada en alguno de sus movimientos (número de transferencia, MTCN, quién envió)
     const porReferencia =
-      texto.length >= 3 && !filtros.soloCliente
+      texto.length >= 3 && !soloDatosCliente
         ? // Las cuentas con un movimiento que coincide se buscan UNA vez (no una consulta por cada cuenta, que con miles
           // de clientes dejaba la búsqueda pegada): se recorren los movimientos y las transferencias una sola vez.
           ` OR cc.referencia ILIKE $${valores.length} OR cc.id = ANY(ARRAY(
@@ -1022,7 +1024,7 @@ export async function listarCuentasCorrientes(filtros: {
   // Si se buscó algo, a cada cuenta se le dice en qué movimiento apareció (para no confundir dos clientes con la misma referencia)
   const buscado = filtros.buscar?.trim() ?? "";
   let filas = r.rows;
-  if (buscado.length >= 3 && filas.length && !filtros.soloCliente) {
+  if (buscado.length >= 3 && filas.length && !soloDatosCliente) {
     const m = await pool.query(
       `SELECT DISTINCT ON (mv.cuenta_corriente_id) mv.cuenta_corriente_id, mv.id, mv.descripcion, mv.fecha, mv.monto,
               count(*) OVER (PARTITION BY mv.cuenta_corriente_id) AS cuantos

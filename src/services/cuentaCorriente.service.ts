@@ -236,11 +236,12 @@ async function revisarPosibleDoble(
  */
 /** "Bancolombia" (la genérica) es solo un método de pago: se anota por dónde se pagó, pero no mueve el saldo de ninguna cuenta. */
 export const CUENTA_SOLO_METODO = /^\s*(bancolombia|bol[ií]vares)\s*$/i;
-/** Cuentas que no llevan saldo en el sistema: las genéricas (Bancolombia, Bolívares) y todas las cuentas de bolívares.
+/** Cuentas que no llevan saldo en el sistema: las genéricas (Bancolombia, Bolívares), las de bolívares y las de pesos.
  *  Lo que se paga por ahí queda anotado en la hoja del cliente; el saldo se cuadra a mano con el cierre de Capital. */
 export async function esCuentaSinSaldo(db: { query: typeof pool.query }, cajaId: number) {
   const c = (await db.query(`SELECT c.nombre, c.tipo, m.codigo FROM cajas c LEFT JOIN monedas m ON m.id = c.moneda_id WHERE c.id = $1`, [cajaId])).rows[0];
-  return !!c && c.tipo === "BANCO" && (CUENTA_SOLO_METODO.test(c.nombre) || c.codigo === "VES");
+  // las de bolívares y las de pesos (Bancolombia, Nequi…); las de dólares/euros (Zelle…) sí llevan saldo
+  return !!c && c.tipo === "BANCO" && (CUENTA_SOLO_METODO.test(c.nombre) || !c.codigo || c.codigo === "VES" || c.codigo === "COP");
 }
 
 export async function registrarMovimientoCuentaCorriente(input: RegistrarMovimientoCCInput) {

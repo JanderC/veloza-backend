@@ -236,6 +236,12 @@ async function revisarPosibleDoble(
  */
 /** "Bancolombia" (la genérica) es solo un método de pago: se anota por dónde se pagó, pero no mueve el saldo de ninguna cuenta. */
 export const CUENTA_SOLO_METODO = /^\s*(bancolombia|bol[ií]vares)\s*$/i;
+/** Cuentas que no llevan saldo en el sistema: las genéricas (Bancolombia, Bolívares) y todas las cuentas de bolívares.
+ *  Lo que se paga por ahí queda anotado en la hoja del cliente; el saldo se cuadra a mano con el cierre de Capital. */
+export async function esCuentaSinSaldo(db: { query: typeof pool.query }, cajaId: number) {
+  const c = (await db.query(`SELECT c.nombre, c.tipo, m.codigo FROM cajas c LEFT JOIN monedas m ON m.id = c.moneda_id WHERE c.id = $1`, [cajaId])).rows[0];
+  return !!c && c.tipo === "BANCO" && (CUENTA_SOLO_METODO.test(c.nombre) || c.codigo === "VES");
+}
 
 export async function registrarMovimientoCuentaCorriente(input: RegistrarMovimientoCCInput) {
   const cantidad = input.cantidadBase !== undefined ? aDecimal(input.cantidadBase, "La cantidad") : null;
@@ -356,9 +362,7 @@ export async function registrarMovimientoCuentaCorriente(input: RegistrarMovimie
 
     // ---------- 2) Caja física, SOLO si este movimiento también mueve efectivo ----------
     let movimientoCaja = null;
-    const soloMetodo =
-      !!input.cajaId &&
-      (await client.query(`SELECT nombre, tipo FROM cajas WHERE id = $1`, [input.cajaId])).rows.some((c) => c.tipo === "BANCO" && CUENTA_SOLO_METODO.test(c.nombre));
+    const soloMetodo = !!input.cajaId && (await esCuentaSinSaldo(client, input.cajaId));
     if (input.cajaId && !soloMetodo) {
       const montoCaja = input.montoCaja !== undefined ? aDecimal(input.montoCaja, "El monto de caja") : monto;
       const monedaCajaId = input.monedaCajaId ?? input.monedaId;
@@ -1646,6 +1650,7 @@ export async function reactivarMovimientoCuentaCorriente(movimientoId: number, u
 async function cobrarComisionBolivares(cajaId: number, monedaId: number, monto: Decimal.Value, envio: EnvioBolivares, detalle: string, usuarioId: number) {
   const comision = comisionBolivares(monto, envio);
   if (comision.lte(0)) return null;
+  if (await esCuentaSinSaldo(pool, cajaId)) return comision.toFixed(2); // no lleva saldo: no se descuenta
   const client = await pool.connect();
   try {
     await client.query("BEGIN");

@@ -41,7 +41,7 @@ export async function obtenerDatosDelSistema() {
             COALESCE((SELECT json_agg(json_build_object('codigo', m.codigo, 'monto', s.monto) ORDER BY m.codigo) FROM saldos_caja s JOIN monedas m ON m.id = s.moneda_id WHERE s.caja_id = c.id AND s.monto <> 0), '[]') AS saldos,
             ${columnaDatos}
      FROM cajas c LEFT JOIN monedas mc ON mc.id = c.moneda_id
-     WHERE c.activo AND c.tipo = 'BANCO' ORDER BY c.id`
+     WHERE c.activo AND c.tipo = 'BANCO' AND lower(trim(c.nombre)) <> 'bancolombia' ORDER BY c.id` // la genérica es solo un método de pago
   );
   // de cada cliente de Confirmaciones: desde cuándo tiene confirmaciones sin pagar (no ha venido a retirar)
   const sinRetirar = await pool.query(

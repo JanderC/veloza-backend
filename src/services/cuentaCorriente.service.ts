@@ -234,6 +234,9 @@ async function revisarPosibleDoble(
  * movimiento de caja asociado -- de forma ATÓMICA. Si algo falla en
  * cualquiera de los dos, no queda ninguno aplicado.
  */
+/** "Bancolombia" (la genérica) es solo un método de pago: se anota por dónde se pagó, pero no mueve el saldo de ninguna cuenta. */
+export const CUENTA_SOLO_METODO = /^\s*bancolombia\s*$/i;
+
 export async function registrarMovimientoCuentaCorriente(input: RegistrarMovimientoCCInput) {
   const cantidad = input.cantidadBase !== undefined ? aDecimal(input.cantidadBase, "La cantidad") : null;
   const tasa = input.tasa !== undefined ? aDecimal(input.tasa, "La tasa") : null;
@@ -353,7 +356,10 @@ export async function registrarMovimientoCuentaCorriente(input: RegistrarMovimie
 
     // ---------- 2) Caja física, SOLO si este movimiento también mueve efectivo ----------
     let movimientoCaja = null;
-    if (input.cajaId) {
+    const soloMetodo =
+      !!input.cajaId &&
+      (await client.query(`SELECT nombre, tipo FROM cajas WHERE id = $1`, [input.cajaId])).rows.some((c) => c.tipo === "BANCO" && CUENTA_SOLO_METODO.test(c.nombre));
+    if (input.cajaId && !soloMetodo) {
       const montoCaja = input.montoCaja !== undefined ? aDecimal(input.montoCaja, "El monto de caja") : monto;
       const monedaCajaId = input.monedaCajaId ?? input.monedaId;
       const tipoMovimiento = montoCaja.isPositive() ? "INGRESO" : "EGRESO";

@@ -235,7 +235,7 @@ async function revisarPosibleDoble(
  * cualquiera de los dos, no queda ninguno aplicado.
  */
 /** "Bancolombia" (la genérica) es solo un método de pago: se anota por dónde se pagó, pero no mueve el saldo de ninguna cuenta. */
-export const CUENTA_SOLO_METODO = /^\s*bancolombia\s*$/i;
+export const CUENTA_SOLO_METODO = /^\s*(bancolombia|bol[ií]vares)\s*$/i;
 
 export async function registrarMovimientoCuentaCorriente(input: RegistrarMovimientoCCInput) {
   const cantidad = input.cantidadBase !== undefined ? aDecimal(input.cantidadBase, "La cantidad") : null;

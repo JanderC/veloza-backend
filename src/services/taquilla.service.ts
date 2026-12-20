@@ -124,7 +124,7 @@ export async function obtenerTaquilla() {
     [caja.id, MONEDAS_TAQUILLA as unknown as string[]]
   );
 
-  const pendientes = await pool.query(`${SELECT_SOLICITUD} AND mc.pagado_en IS NULL ORDER BY mc.confirmado_en DESC NULLS LAST, mc.fecha, mc.id`);
+  const pendientes = await pool.query(`${SELECT_SOLICITUD} AND mc.pagado_en IS NULL ORDER BY COALESCE(mc.confirmado_en, mc.fecha) DESC, mc.id DESC`);
   // Pagadas por esta taquilla: las de esta sesión de caja; con la caja cerrada, las de hoy.
   // (Las por pagar se ven en las dos taquillas: la que la paga se la queda.)
   const pagadas = abierta

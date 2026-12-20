@@ -198,7 +198,7 @@ async function revisarFotoRepetida(client: PoolClient, huellas: string[]) {
  */
 async function revisarPosibleDoble(
   client: PoolClient,
-  d: { terceroId: number; monedaId: number; canalId: number; monto: Decimal; confirmado: boolean }
+  d: { terceroId: number; monedaId: number; canalId: number; monto: Decimal; confirmado: boolean; descripcion: string }
 ): Promise<number | null> {
   if (d.monto.isZero()) return null;
   await client.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`doble-conf:${d.terceroId}:${d.monedaId}:${d.monto.abs().toFixed(2)}`]);
@@ -213,10 +213,17 @@ async function revisarPosibleDoble(
         AND mc.monto = $4::numeric AND NOT mc.anulado AND mc.reverso_de_id IS NULL AND mc.pago_parcial_de_id IS NULL
         AND NOT EXISTS (SELECT 1 FROM movimientos_cuenta_corriente p WHERE p.pagado_movimiento_id = mc.id)
         AND mc.fecha > now() - interval '3 days' AND mc.created_at > now() - interval '12 hours'
-      ORDER BY mc.created_at DESC LIMIT 1`,
+      ORDER BY mc.created_at DESC`,
     [d.terceroId, d.monedaId, d.canalId, d.monto.toFixed(4)]
   );
-  const ya = r.rows[0];
+  // Con referencias distintas es otra transferencia (la misma referencia ya la frena revisarReferenciaRepetida):
+  // solo se pregunta cuando no hay referencia con qué comparar
+  const nuevas = codigosDeLaDescripcion(d.descripcion).map((c) => c.replace(/^0+/, ""));
+  const distinta = (desc: string) => {
+    const otras = codigosDeLaDescripcion(desc ?? "").map((c) => c.replace(/^0+/, ""));
+    return nuevas.length > 0 && otras.length > 0 && !nuevas.some((c) => otras.some((o) => o === c || o.startsWith(c) || c.startsWith(o)));
+  };
+  const ya = r.rows.find((x) => !distinta(x.descripcion));
   if (!ya) return null;
   if (d.confirmado) return ya.id;
   const monto = d.monto.abs().toNumber().toLocaleString("es-CO", { maximumFractionDigits: 2 });
@@ -309,6 +316,7 @@ export async function registrarMovimientoCuentaCorriente(input: RegistrarMovimie
         canalId: canalMov,
         monto,
         confirmado: !!input.confirmarDoble,
+        descripcion: input.descripcion ?? "",
       });
     }
 

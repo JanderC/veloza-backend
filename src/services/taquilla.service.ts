@@ -787,8 +787,11 @@ export async function crearOperacionTaquilla(input: OperacionInput) {
           `SELECT o.created_at, u.nombre AS usuario FROM operaciones_taquilla o LEFT JOIN usuarios u ON u.id = o.usuario_id
             WHERE o.caja_id = $1 AND o.tipo = $2 AND o.cantidad = $3::numeric AND o.moneda_operacion = $4 AND o.medio = $5
               AND COALESCE(o.descripcion, '') = $6 AND o.estado <> 'ANULADA' AND o.created_at > now() - interval '10 minutes'
+              -- con otro cliente escrito (nombre o teléfono distinto) no es el mismo: varias personas cambian un billete de 100
+              AND NOT ($7 <> '' AND lower(trim(COALESCE(o.cliente_nombre, ''))) <> lower($7))
+              AND NOT ($8 <> '' AND regexp_replace(COALESCE(o.cliente_telefono, ''), '\\D', '', 'g') <> $8)
             ORDER BY o.created_at DESC LIMIT 1`,
-          [caja.id, input.tipo, cantidad.toFixed(4), codigoOperacion, medio, input.descripcion?.trim() || ""]
+          [caja.id, input.tipo, cantidad.toFixed(4), codigoOperacion, medio, input.descripcion?.trim() || "", input.clienteNombre?.trim().toLowerCase() || "", (input.clienteTelefono ?? "").replace(/\D/g, "")]
         )
       ).rows[0];
       if (ya) {

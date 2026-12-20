@@ -57,7 +57,7 @@ const SELECT_SOLICITUD = `
          mc.estado_confirmacion, (mc.comprobante_key IS NOT NULL) AS tiene_comprobante,
          mc.confirmado_en, uc.nombre AS confirmado_por_nombre, cfc.nombre AS confirmado_caja_nombre,
          mc.pagado_en, mc.pagado_medio, mc.pagado_caja_id, cp.nombre AS pagado_caja_nombre, up.nombre AS pagado_por_nombre, ur.nombre AS registrado_por_nombre,
-         cc.id AS cuenta_id, cc.referencia AS cliente_referencia, m.codigo AS moneda_codigo, m.decimales AS moneda_decimales,
+         cc.id AS cuenta_id, cc.tercero_id, cc.referencia AS cliente_referencia, m.codigo AS moneda_codigo, m.decimales AS moneda_decimales,
          ch.nombre AS canal_nombre,
          t.nombre AS cliente_nombre, t.telefono AS cliente_telefono, t.identificacion AS cliente_cedula,
          -- quién retiró si no fue el cliente (to_jsonb: funciona antes y después de la migración 059)

@@ -21,6 +21,9 @@ const envSchema = z.object({
   // el servidor arranca igual y ella solo saluda. La clave es propia: no se mezcla con la de la IA de WhatsApp.
   ASSISTANT_ANTHROPIC_API_KEY: z.string().optional(),
   ASSISTANT_USER_IDS: z.string().optional(),
+  ASSISTANT_MODEL: z.string().optional(),
+  ASSISTANT_DAILY_LIMIT: z.string().optional(),
+  ASSISTANT_GRATIS: z.string().optional(),
 });
 
 const parsed = envSchema.safeParse(process.env);

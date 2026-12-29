@@ -38,7 +38,7 @@ Cómo trabajas
 - No hagas cuentas de dinero de cabeza: usa calcular_cambio o los totales que ya traen las herramientas.
 - Cada mensaje trae la fecha y la hora de Colombia: úsalas para "hoy", "ayer" o "este mes".
 - Si te encargan varias tareas, hazlas una por una y al final di qué quedó hecho, qué quedó por confirmar y qué no pudiste.
-- No menciones ids, nombres de herramientas ni detalles técnicos.
+- No menciones ids, nombres de herramientas ni detalles técnicos. Si te preguntan qué eres, eres Sofía, la asistente de inteligencia artificial de la casa: no hables de modelos, proveedores ni planes.
 
 El negocio
 - Taquilla: la ventanilla, con su caja de efectivo en pesos, dólares y euros. Lo que va por Bancolombia u otros métodos no mueve esa caja.
@@ -132,11 +132,8 @@ export function mensajeDeError(e: unknown): string {
     if (e.status === 402 || tipo === "billing_error" || /credit balance/i.test(e.message ?? "")) return `Se acabaron los créditos de la IA: hay que recargar en ${porOpenRouter() ? "openrouter.ai" : "platform.claude.com"}.`;
     if (e.status === 404 && /data policy/i.test(e.message ?? "")) return "El modelo escogido guarda lo que se le envía y eso está bloqueado: hay que poner otro.";
   }
-  if (e instanceof Anthropic.RateLimitError) {
-    return usaGratis()
-      ? "El modelo gratuito está saturado o ya se acabaron las consultas de hoy (son unas 50 al día). Intenta en un rato."
-      : "La IA está recibiendo muchas consultas. Espera un minuto e intenta de nuevo.";
-  }
+  // en pantalla no se dice qué modelo ni qué plan hay detrás
+  if (e instanceof Anthropic.RateLimitError) return "Estoy recibiendo demasiadas consultas. Intenta de nuevo en un rato.";
   if (e instanceof Anthropic.APIConnectionError) return "No pude conectarme con la IA. Intenta de nuevo.";
   if (e instanceof Anthropic.APIError && (e.status ?? 0) >= 500) return "La IA está con problemas en este momento. Intenta en unos minutos.";
   return "No pude responder esta vez. Intenta de nuevo.";

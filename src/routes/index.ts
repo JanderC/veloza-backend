@@ -22,6 +22,7 @@ import { taquillasRouter } from "./taquillas.routes";
 import { cajaFuerteRouter } from "./cajaFuerte.routes";
 import { capitalRouter } from "./capital.routes";
 import { contratosRouter } from "./contratos.routes";
+import { assistantRouter } from "./assistant.routes";
 
 export const router = Router();
 
@@ -51,3 +52,5 @@ router.use("/caja-fuerte", cajaFuerteRouter);
 router.use("/capital", capitalRouter);
 // contratos y firmas (con la página pública donde se firma con el link)
 router.use("/contratos", contratosRouter);
+// la asistente de los dueños
+router.use("/assistant", assistantRouter);

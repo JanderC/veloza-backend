@@ -17,6 +17,10 @@ const envSchema = z.object({
   R2_BUCKET: z.string().min(1).optional(),
   R2_ACCESS_KEY_ID: z.string().min(1).optional(),
   R2_SECRET_ACCESS_KEY: z.string().min(1).optional(),
+  // La asistente de los dueños (services/assistant). Todo opcional y sin mínimo: sin clave, o con la variable vacía,
+  // el servidor arranca igual y ella solo saluda. La clave es propia: no se mezcla con la de la IA de WhatsApp.
+  ASSISTANT_ANTHROPIC_API_KEY: z.string().optional(),
+  ASSISTANT_USER_IDS: z.string().optional(),
 });
 
 const parsed = envSchema.safeParse(process.env);

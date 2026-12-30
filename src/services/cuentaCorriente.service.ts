@@ -1096,15 +1096,15 @@ export async function actualizarCanal(id: number, cambios: { nombre?: string; ac
 
 /**
  * La hoja del Excel: saldo pendiente con el que arranca el período, cada movimiento con
- * su TOTAL corrido, y las sumas. El total se calcula en orden de fecha (no de carga), así
- * un movimiento cargado con fecha de ayer queda donde corresponde.
+ * su TOTAL corrido, y las sumas. El orden es por día y, dentro del día, el orden en que se cargaron: lo que se
+ * anota hoy con fecha de ayer queda al final de ayer, no metido en el medio por la hora.
  */
 export async function obtenerEstadoCuenta(id: number, filtros: { desde?: string; hasta?: string }) {
   const cuenta = await obtenerCuentaCorriente(id);
   const dia = `(fecha AT TIME ZONE '${ZONA}')::date`;
   const r = await pool.query(
     `WITH corridos AS (
-       SELECT mc.*, sum(mc.monto) OVER (ORDER BY mc.fecha, mc.id) AS total
+       SELECT mc.*, sum(mc.monto) OVER (ORDER BY ${dia.replace("fecha", "mc.fecha")}, mc.id) AS total
        FROM movimientos_cuenta_corriente mc WHERE mc.cuenta_corriente_id = $1
      )
      SELECT c.id, c.fecha, c.descripcion, c.tipo, c.cantidad_base, c.tasa, c.tasa_es_porcentaje, c.comision_descontada, c.comision_incluida, c.estado_confirmacion, (c.comprobante_key IS NOT NULL) AS tiene_comprobante, c.pagado_en, c.cuenta_destino, c.monto, c.total, c.anulado, c.reverso_de_id,
@@ -1123,7 +1123,7 @@ export async function obtenerEstadoCuenta(id: number, filtros: { desde?: string;
      LEFT JOIN categorias_movimiento cat ON cat.id = c.categoria_id
      WHERE ($2::date IS NULL OR ${dia.replace("fecha", "c.fecha")} >= $2::date)
        AND ($3::date IS NULL OR ${dia.replace("fecha", "c.fecha")} <= $3::date)
-     ORDER BY c.fecha, c.id`,
+     ORDER BY ${dia.replace("fecha", "c.fecha")}, c.id`,
     [id, filtros.desde ?? null, filtros.hasta ?? null]
   );
   const anterior = await pool.query(

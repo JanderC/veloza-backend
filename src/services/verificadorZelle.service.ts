@@ -61,7 +61,10 @@ export async function verificarZelle(imagen: Buffer, mime: string, usuarioId: nu
   const ya = (await pool.query(`SELECT nivel, puntaje, duplicado, hallazgos, datos FROM verificaciones_zelle WHERE huella = $1 AND usuario_id = $2 AND created_at > now() - interval '15 minutes' ORDER BY id DESC LIMIT 1`, [huella, usuarioId])).rows[0];
   if (ya) return salida(ya);
 
-  const datos = ordenar(await leerImagenConIA(imagen, mime, INSTRUCCIONES));
+  // sin decirle qué día es, la IA toma las fechas recientes por falsas
+  const hoy = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Bogota" }).format(new Date());
+  const instrucciones = `${INSTRUCCIONES}\nHoy es ${hoy}. No juzgues las fechas (de eso se encarga el sistema): una fecha reciente NO es señal de edición. La Z morada en una esquina del avatar es la posición normal del logo de Zelle.`;
+  const datos = ordenar(await leerImagenConIA(imagen, mime, instrucciones));
   if (!datos.es_zelle) return { aplica: false };
 
   const numero = datos.numero_confirmacion;
@@ -86,7 +89,6 @@ export async function verificarZelle(imagen: Buffer, mime: string, usuarioId: nu
           )
         ).rows
       : [];
-  const hoy = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Bogota" }).format(new Date());
   const dictamen = evaluar(datos, previas, enMovimientos, hoy);
 
   // lo grave se guarda con la imagen, como evidencia

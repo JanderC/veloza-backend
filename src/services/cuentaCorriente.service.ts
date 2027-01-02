@@ -1,3 +1,4 @@
+import { revisarZelleAlGuardar } from "./bloqueoZelle";
 import { PoolClient } from "pg";
 import Decimal from "decimal.js";
 import * as XLSX from "xlsx";
@@ -318,6 +319,12 @@ export async function registrarMovimientoCuentaCorriente(input: RegistrarMovimie
         confirmado: !!input.confirmarDoble,
         descripcion: input.descripcion ?? "",
       });
+    }
+
+    // Zelle marcado como fraude, o plata que entra y fue a una cuenta ajena: no se guarda sin la autorización de David
+    if (!input.reversoDeId) {
+      const numeros = [input.descripcion, ...(input.transferencias ?? []).map((t) => t.referencia)].filter(Boolean).join(" ");
+      await revisarZelleAlGuardar(client, numeros, cuenta.modulo === "CAJA" ? monto.isPositive() : monto.isNegative());
     }
 
     const saldoAnterior = new Decimal(cuenta.saldo_actual);

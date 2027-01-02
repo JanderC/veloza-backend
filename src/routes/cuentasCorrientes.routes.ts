@@ -48,6 +48,7 @@ import {
 import { importarSaldosIniciales, ResultadoFila } from "../services/importacionSaldos.service";
 import { leerComprobante } from "../services/lecturaComprobante.service";
 import { verificarZelle } from "../services/verificadorZelle.service";
+import { autorizarZelle } from "../services/bloqueoZelle";
 import { reconocerCuentaBanco } from "../services/capital.service";
 import { leerTextoEnServidor } from "../services/ocrServidor.service";
 
@@ -608,6 +609,17 @@ cuentasCorrientesRouter.post("/verificar-zelle", requireAuth, requireRole("ADMIN
   try {
     if (!req.file || !/^image\/(jpeg|png|webp|gif)$/.test(req.file.mimetype)) return res.status(400).json({ error: "Adjuntá la imagen del comprobante" });
     res.json(await verificarZelle(req.file.buffer, req.file.mimetype, req.user!.id));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// David autoriza un Zelle bloqueado (se revisa adentro que sea él)
+cuentasCorrientesRouter.post("/verificar-zelle/autorizar", requireAuth, async (req, res, next) => {
+  try {
+    const { numero } = z.strictObject({ numero: z.string().min(6).max(60) }).parse(req.body);
+    await autorizarZelle(numero, req.user!.id);
+    res.json({ ok: true });
   } catch (err) {
     next(err);
   }

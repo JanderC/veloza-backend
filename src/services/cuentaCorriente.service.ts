@@ -1333,7 +1333,7 @@ export async function obtenerTasasRecientes(cuentaId: number) {
   const fijada = cuenta.rows[0]?.tasa_habitual ?? ultimaDeEsta?.tasa ?? null;
   // La referencia que más se usa con esta persona (sin el nombre de quien envió ni el detalle del cobro)
   const ref = await pool.query(
-    `SELECT regexp_replace(split_part(descripcion, ' · ', 1), ' \([0-9.,]+ [A-Z]{3,5} a [0-9.,]+\)$', '') AS referencia, count(*) AS veces, max(id) AS ultimo
+    `SELECT regexp_replace(split_part(descripcion, ' · ', 1), ' \\([0-9.,]+ [A-Z]{3,5} a [0-9.,]+\\)$', '') AS referencia, count(*) AS veces, max(id) AS ultimo
      FROM (SELECT id, descripcion FROM movimientos_cuenta_corriente
            WHERE cuenta_corriente_id = $1 AND NOT anulado AND descripcion IS NOT NULL
              AND descripcion NOT LIKE 'Reverso de%' AND descripcion <> 'Saldo pendiente inicial'
@@ -1341,7 +1341,26 @@ export async function obtenerTasasRecientes(cuentaId: number) {
      GROUP BY 1 ORDER BY veces DESC, ultimo DESC LIMIT 1`,
     [cuentaId]
   );
+  // La última tasa usada con cada referencia (de cualquier cliente), separando lo que suma de lo que resta y la moneda de
+  // la cuenta: al tocar «Bolívares», «Zelle», «USDT»… vuelve la de la última vez
+  const porReferencia = await pool.query(
+    `SELECT DISTINCT ON (lower(referencia), resta, moneda) referencia, resta, moneda, tasa, id FROM (
+       SELECT regexp_replace(trim(split_part(m.descripcion, ' · ', 1)), ' \\([0-9.,]+ [A-Z]{3,5} a [0-9.,]+\\)$', '') AS referencia,
+              m.monto < 0 AS resta, mo.codigo AS moneda, m.tasa, m.id
+       FROM movimientos_cuenta_corriente m
+       JOIN cuentas_corrientes cc ON cc.id = m.cuenta_corriente_id
+       JOIN monedas mo ON mo.id = cc.moneda_id
+       WHERE m.tasa IS NOT NULL AND NOT m.anulado AND m.reverso_de_id IS NULL AND NOT m.tasa_es_porcentaje
+         AND NOT m.comision_descontada AND m.descripcion IS NOT NULL
+         AND m.id > (SELECT COALESCE(max(id), 0) - 3000 FROM movimientos_cuenta_corriente)
+     ) x
+     ORDER BY lower(referencia), resta, moneda, id DESC`
+  );
+  const ultimas = porReferencia.rows
+    .sort((a, b) => Number(b.id) - Number(a.id))
+    .map((f) => ({ referencia: f.referencia as string, resta: f.resta as boolean, moneda: f.moneda as string, tasa: new Decimal(f.tasa).toFixed() }));
   return {
+    ultimas,
     tasas,
     porcentajes,
     tasaHabitual: fijada != null ? new Decimal(fijada).toFixed() : null,

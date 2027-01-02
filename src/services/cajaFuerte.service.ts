@@ -1,6 +1,7 @@
 import Decimal from "decimal.js";
 import { pool } from "../db/pool";
 import { abrirTurnoSiFalta } from "./cierreCaja.service";
+import { CARGADO_A_MANO, puedeCorregirCajaFuerte } from "./correccionCajaFuerte.service";
 
 const ZONA = "America/Bogota";
 // Lo que se lleva en la Caja Fuerte: dólares, pesos colombianos y euros
@@ -30,7 +31,7 @@ export interface FiltrosCajaFuerte {
  * La Caja Fuerte: cuánto hay en dólares, pesos y euros, lo que entró y salió hoy, y sus movimientos paginados
  * (los más nuevos primero). Cada movimiento trae cómo quedaron los tres saldos después de él.
  */
-export async function obtenerCajaFuerte(filtros: FiltrosCajaFuerte = {}) {
+export async function obtenerCajaFuerte(filtros: FiltrosCajaFuerte = {}, usuarioId?: number) {
   const caja = await cajaFuerte();
   const codigos = MONEDAS_CAJA_FUERTE as unknown as string[];
 
@@ -72,6 +73,8 @@ export async function obtenerCajaFuerte(filtros: FiltrosCajaFuerte = {}) {
 
   const fijo = (v: unknown) => new Decimal((v as string | null) ?? 0).toFixed(4);
   return {
+    // si quien mira puede corregir o eliminar lo cargado a mano
+    puedeCorregir: usuarioId !== undefined && (await puedeCorregirCajaFuerte(usuarioId)),
     caja,
     cajaMovimientos,
     cajas: cajas.rows.map((c) => ({ id: c.id as number, nombre: c.nombre as string, tipo: c.tipo as string, esFuerte: c.id === caja.id, usd: fijo(c.usd), cop: fijo(c.cop), eur: fijo(c.eur) })),
@@ -137,6 +140,9 @@ export async function movimientosDeCaja(cajaId: number, filtros: Omit<FiltrosCaj
   const BASE = `
     WITH m AS (
       SELECT k.id, k.tipo::text AS tipo, k.monto, k.saldo_nuevo, k.created_at, k.observacion, k.referencia AS ref_caja, mo.codigo,
+             k.anulado, ${CARGADO_A_MANO} AS a_mano,
+             (SELECT json_agg(json_build_object('accion', e.accion, 'fecha', e.created_at, 'usuario', eu.nombre, 'motivo', e.motivo, 'antes', e.antes, 'despues', e.despues) ORDER BY e.id)
+              FROM movimientos_caja_ediciones e LEFT JOIN usuarios eu ON eu.id = e.usuario_id WHERE e.movimiento_id = k.id) AS historial,
              u.nombre AS usuario_nombre, t.tipo::text AS transaccion_tipo, t.observacion AS transaccion_observacion,
              co.nombre AS caja_origen, cd.nombre AS caja_destino,
              cc.cliente AS cc_cliente, cc.modulo AS cc_modulo, cc.descripcion AS cc_descripcion,
@@ -226,6 +232,9 @@ export async function movimientosDeCaja(cajaId: number, filtros: Omit<FiltrosCaj
         origen: (deCliente ? "CLIENTE" : deVentanilla ? "VENTANILLA" : f.transaccion_tipo === "TRANSFERENCIA_INTERNA" ? "ENTRE_CAJAS" : "MANUAL") as "CLIENTE" | "VENTANILLA" | "ENTRE_CAJAS" | "MANUAL",
         operacion,
         manual: f.transaccion_tipo == null && !deCliente && !deVentanilla,
+        corregible: !!f.a_mano && !f.anulado,
+        anulado: !!f.anulado,
+        historial: (f.historial as unknown[] | null) ?? [],
         usuario: (f.usuario_nombre as string | null) ?? "—",
         saldoUsd: f.saldo_usd != null ? fijo(f.saldo_usd) : null,
         saldoCop: f.saldo_cop != null ? fijo(f.saldo_cop) : null,

@@ -1,5 +1,5 @@
 // Los dos bloqueos de Zelle al guardar un movimiento: uno marcado ROJO, o plata que entra pero fue a una cuenta que
-// no es de la casa. Solo David puede autorizar la excepción.
+// no es de la casa. Solo David puede autorizar la excepción, o marcar como falso uno que el verificador dejó pasar.
 import { pool } from "../db/pool";
 
 // Correos o teléfonos Zelle donde recibe la casa. Vacía = el bloqueo por destinatario todavía no está activo.
@@ -41,6 +41,18 @@ export async function motivoDeBloqueo(db: Consultor, texto: string, entrada: boo
 export async function revisarZelleAlGuardar(db: Consultor, texto: string, entrada: boolean) {
   const motivo = await motivoDeBloqueo(db, texto, entrada);
   if (motivo) throw errorHttp(motivo, 409);
+}
+
+/** David dice que ese comprobante es falso: desde ahí sale ROJO y no se guarda, para nadie. */
+export async function marcarZelleFalso(numero: string, usuarioId: number) {
+  if (!(await puedeAutorizarZelle(usuarioId))) throw errorHttp("Solo David puede marcar un Zelle como falso", 403);
+  const r = await pool.query(
+    `UPDATE verificaciones_zelle SET nivel = 'ROJO', puntaje = 100,
+       datos = (datos - 'autorizado_por' - 'autorizado_en') || jsonb_build_object('marcado_falso', true, 'marcado_falso_por', $2::int, 'marcado_falso_en', now())
+     WHERE lower(numero) = lower($1) RETURNING id`,
+    [numero, usuarioId]
+  );
+  if (!r.rows.length) throw errorHttp("Ese Zelle no se ha revisado", 404);
 }
 
 /** David autoriza lo revisado hasta ahora de ese número; si llega otra captura mala, vuelve a bloquear. */

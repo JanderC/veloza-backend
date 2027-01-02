@@ -136,7 +136,7 @@ async function modelosDeVisionDeGroq(clave: string): Promise<string[]> {
   }
 }
 
-async function leerConGroq(clave: string, imagen: Buffer, mime: string): Promise<Record<string, unknown>> {
+async function leerConGroq(clave: string, imagen: Buffer, mime: string, instrucciones = INSTRUCCIONES): Promise<Record<string, unknown>> {
   if (Date.now() < groqPausadoHasta) throw errorHttp("La lectura con IA no está disponible en este momento", 501);
   let ultimo = "sin respuesta";
   const candidatos = [...new Set([modeloQueFunciona, ...MODELOS_GROQ].filter((m): m is string => !!m))];
@@ -158,13 +158,13 @@ async function leerConGroq(clave: string, imagen: Buffer, mime: string): Promise
         body: JSON.stringify({
           model: modelo,
           temperature: 0,
-          max_completion_tokens: 400,
+          max_completion_tokens: instrucciones === INSTRUCCIONES ? 400 : 900,
           response_format: { type: "json_object" },
           messages: [
             {
               role: "user",
               content: [
-                { type: "text", text: INSTRUCCIONES },
+                { type: "text", text: instrucciones },
                 { type: "image_url", image_url: { url: `data:${mime};base64,${imagen.toString("base64")}` } },
               ],
             },
@@ -269,13 +269,13 @@ function configPensar(modelo: string): Record<string, unknown> | null {
   return null;
 }
 
-async function pedirAGemini(clave: string, modelo: string, imagen: { mime_type: string; data: string }, senal: AbortSignal): Promise<Record<string, unknown>> {
+async function pedirAGemini(clave: string, modelo: string, imagen: { mime_type: string; data: string }, senal: AbortSignal, instrucciones = INSTRUCCIONES): Promise<Record<string, unknown>> {
   const pensar = configPensar(modelo);
   const res = await fetch(`${GEMINI_URL}/models/${encodeURIComponent(modelo)}:generateContent`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-goog-api-key": clave },
     body: JSON.stringify({
-      contents: [{ role: "user", parts: [{ text: INSTRUCCIONES }, { inline_data: imagen }] }],
+      contents: [{ role: "user", parts: [{ text: instrucciones }, { inline_data: imagen }] }],
       generationConfig: { temperature: 0, maxOutputTokens: 1024, responseMimeType: "application/json", ...(pensar ? { thinkingConfig: pensar } : {}) },
     }),
     signal: senal,
@@ -284,7 +284,7 @@ async function pedirAGemini(clave: string, modelo: string, imagen: { mime_type: 
   if (!res.ok) {
     if (res.status === 400 && pensar && /thinking/i.test(cuerpo)) {
       sinConfigPensar.add(modelo);
-      return pedirAGemini(clave, modelo, imagen, senal);
+      return pedirAGemini(clave, modelo, imagen, senal, instrucciones);
     }
     const mensaje = `Gemini ${modelo} ${res.status}: ${cuerpo.replace(/\s+/g, " ").slice(0, 160)}`;
     if (res.status === 401 || res.status === 403) {
@@ -329,7 +329,7 @@ async function modelosExtra(clave: string) {
   return modelos;
 }
 
-async function leerConGemini(claves: string[], imagen: Buffer, mime: string): Promise<Record<string, unknown>> {
+async function leerConGemini(claves: string[], imagen: Buffer, mime: string, instrucciones = INSTRUCCIONES): Promise<Record<string, unknown>> {
   const vigentes = claves.filter((c) => (clavePausadaHasta.get(c) ?? 0) <= Date.now());
   if (!vigentes.length) throw errorHttp("La lectura con IA no está disponible en este momento: Google rechazó la clave", 501);
   const libre = (p: { clave: string; modelo: string }) => (modeloPausadoHasta.get(par(p.clave, p.modelo)) ?? 0) <= Date.now();
@@ -375,7 +375,7 @@ async function leerConGemini(claves: string[], imagen: Buffer, mime: string): Pr
       enCurso++;
       // si este se demora, el siguiente arranca a la par
       escalon = setTimeout(lanzar, ESCALON_MS);
-      pedirAGemini(clave, modelo, datos, corte.signal).then(
+      pedirAGemini(clave, modelo, datos, corte.signal, instrucciones).then(
         (leido) => {
           parQueFunciona = par(clave, modelo);
           cerrar(leido);
@@ -395,6 +395,21 @@ async function leerConGemini(claves: string[], imagen: Buffer, mime: string): Pr
     }
     lanzar();
   });
+}
+
+/** Lee una imagen con otras instrucciones (lo usa el verificador de Zelle): Gemini y, si falla, Groq. */
+export async function leerImagenConIA(imagen: Buffer, mime: string, instrucciones: string): Promise<Record<string, unknown>> {
+  const claves = clavesGemini();
+  const groq = process.env.GROQ_API_KEY?.trim();
+  if (claves.length) {
+    try {
+      return await leerConGemini(claves, imagen, mime, instrucciones);
+    } catch (e) {
+      if (!groq) throw e;
+    }
+  }
+  if (groq) return leerConGroq(groq, imagen, mime, instrucciones);
+  throw errorHttp("La lectura con IA no está configurada en el servidor", 501);
 }
 
 /**

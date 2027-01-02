@@ -47,6 +47,7 @@ import {
 } from "../services/cuentaCorriente.service";
 import { importarSaldosIniciales, ResultadoFila } from "../services/importacionSaldos.service";
 import { leerComprobante } from "../services/lecturaComprobante.service";
+import { verificarZelle } from "../services/verificadorZelle.service";
 import { reconocerCuentaBanco } from "../services/capital.service";
 import { leerTextoEnServidor } from "../services/ocrServidor.service";
 
@@ -601,6 +602,16 @@ cuentasCorrientesRouter.post(
     }
   }
 );
+
+// Verificador antifraude de comprobantes Zelle: dictamen de riesgo (no confirma que el dinero haya llegado)
+cuentasCorrientesRouter.post("/verificar-zelle", requireAuth, requireRole("ADMIN", "ASESOR", "CAJERO"), upload.single("imagen"), async (req, res, next) => {
+  try {
+    if (!req.file || !/^image\/(jpeg|png|webp|gif)$/.test(req.file.mimetype)) return res.status(400).json({ error: "Adjuntá la imagen del comprobante" });
+    res.json(await verificarZelle(req.file.buffer, req.file.mimetype, req.user!.id));
+  } catch (err) {
+    next(err);
+  }
+});
 
 // El texto de la captura leído en el servidor: respaldo cuando el navegador no puede leerla y la IA no está
 cuentasCorrientesRouter.post(
